@@ -90,8 +90,8 @@ test("renderAuditorWidgetLines shows auditor progress with current tool", () => 
 	// Should show audit heading with duration (5s)
 	assert.match(lines[0], /Audit/);
 	assert.match(lines[0], /auditing/);
-	// Should show current tool
-	assert.match(lines.join("\n"), /tool.*read.*test\.txt/);
+	// Should show current tool with a seconds-based duration.
+	assert.match(lines.join("\n"), /tool.*read.*test\.txt.*5s/);
 	// Should show recent output lines
 	assert.match(lines.join("\n"), /checking file exists/);
 	assert.match(lines.join("\n"), /confirming test coverage/);
@@ -510,7 +510,7 @@ test("GoalWidgetComponent unfocused with 38 open goals at width 109", () => {
 	const component = new GoalWidgetComponent({
 		tui,
 		theme: createMockTheme(),
-		getGoal: () => undefined,
+		getGoal: () => null,
 		getOpenGoalCount: () => 38,
 		getSettings: () => ({}),
 	});

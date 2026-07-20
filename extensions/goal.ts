@@ -13,6 +13,7 @@ import {
 	buildTweakConfirmationText,
 	extractVerificationContract,
 	goalDraftingPrompt,
+	renderConfirmationTasks,
 	validateGoalDraftProposal,
 	type GoalDraftingFocus,
 } from "./goal-draft.ts";
@@ -36,15 +37,20 @@ import {
 import {
 	ABORT_GOAL_TOOL_NAME,
 	ACTIVE_GOAL_TOOL_NAMES,
+	CHECKPOINT_GOAL_TOOL_NAME,
 	COMPLETE_TASK_TOOL_NAME,
 	CREATE_GOAL_TOOL_NAME,
+	EXECUTE_PLAN_TOOL_NAME,
+	PLAN_TOOL_NAMES,
 	POST_STOP_ALLOWED_TOOLS,
 	PROPOSE_DRAFT_TOOL_NAME,
 	PROPOSE_TASK_LIST_TOOL_NAME,
 	PROPOSE_TWEAK_TOOL_NAME,
 	QUESTIONNAIRE_TOOL_NAME,
 	QUESTION_TOOL_NAME,
+	SAVE_PLAN_TOOL_NAME,
 	SISYPHUS_STEP_TOOL_NAME,
+	START_PLAN_TOOL_NAME,
 	GOAL_PROGRESS_TOOL_NAMES,
 	lifecycleToolNamesForGoalStatus,
 	SKIP_TASK_TOOL_NAME,
@@ -109,6 +115,14 @@ import {
 	unfocusedOpenGoalsPrompt,
 	untrustedObjectiveBlock,
 } from "./prompts/goal-prompts.ts";
+import { planModePrompt, planStatusText } from "./prompts/plan-prompts.ts";
+import { createPlan, type PlanRecord } from "./plan-record.ts";
+import {
+	archivePlanFile,
+	readLatestActivePlan,
+	withPlanLock,
+	writeActivePlanFile,
+} from "./storage/plan-files.ts";
 import { buildGoalRunningNotification } from "./widgets/goal-notifications.ts";
 import { GoalWidgetComponent, type AuditorWidgetProgress } from "./widgets/goal-widget.ts";
 import { showEscapeDialog, type EscapeDialogResult } from "./widgets/goal-escape-dialog.ts";
@@ -218,6 +232,10 @@ function detailedSummary(goal: GoalRecord | null): string {
 		if (firstPending) {
 			lines.push(`Next pending task: ${firstPending.id} — ${firstPending.title}`);
 		}
+	}
+	if (goal.checkpoint) {
+		lines.push(`Checkpoint: ${goal.checkpoint.summary}`);
+		lines.push(`Next action: ${goal.checkpoint.nextAction}`);
 	}
 	if (goal.activePath) lines.push(`File: ${goal.activePath}`);
 	if (goal.archivedPath) lines.push(`Archive: ${goal.archivedPath}`);
@@ -373,6 +391,26 @@ function assistantTurnTokens(message: unknown): number {
 	return usageChannelTokens(usage.input) + usageChannelTokens(usage.output);
 }
 
+function normalizeDirectTasks(value: unknown): GoalTask[] | undefined {
+	if (!Array.isArray(value) || value.length === 0) return undefined;
+	const tasks = value
+		.map((item) => item && typeof item === "object" ? normalizeTaskItem(item as Record<string, unknown>) : undefined)
+		.filter((task): task is GoalTask => Boolean(task));
+	return tasks.length > 0 ? tasks : undefined;
+}
+
+function firstDuplicateTaskId(tasks: GoalTask[]): string | undefined {
+	const seen = new Set<string>();
+	const queue = [...tasks];
+	while (queue.length > 0) {
+		const task = queue.shift()!;
+		if (seen.has(task.id)) return task.id;
+		seen.add(task.id);
+		if (task.subtasks) queue.push(...task.subtasks);
+	}
+	return undefined;
+}
+
 function isMeaningfulProgressToolCall(toolName: string, args: unknown): boolean {
 	if (!GOAL_PROGRESS_TOOL_SET.has(toolName)) return false;
 		if (toolName === "read") {
@@ -405,6 +443,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
 			focusedGoalId = null;
 		},
 	};
+	let activePlan: PlanRecord | null = null;
 	let continuationQueuedFor: string | null = null;
 	let continuationScheduledFor: string | null = null;
 	let continuationTimer: ReturnType<typeof setTimeout> | null = null;
@@ -429,8 +468,15 @@ export default function goalExtension(pi: ExtensionAPI): void {
 	//   after their successful execute. Once set, pi.on("tool_call") blocks all
 	//   subsequent in-turn tool calls except POST_STOP_ALLOWED_TOOLS. This is the
 	//   schema fix for "agent keeps writing files after pause_goal".
+	// turnSeq: lightweight generation counter, incremented at each turn start.
+	//   Used to scope turnStoppedFor so stale markers from prior turns or sessions
+	//   cannot poison a resumed active goal.
+	// checkpointGoalId: remembers the incoming goal id from queued continuations.
+	//   When set but the goal is no longer active/autoContinue, work tools are blocked.
 	let goalWorkToolCalledThisTurn = false;
-	let turnStoppedFor: string | null = null;
+	let turnSeq = 0;
+	let turnStoppedFor: { goalId: string; turnSeq: number } | null = null;
+	let checkpointGoalId: string | null = null;
 
 	// #5 post-compaction resync: when a compaction just happened, the next agent
 	// turn gets an extra reminder block. Set in session_compact, consumed
@@ -475,12 +521,14 @@ export default function goalExtension(pi: ExtensionAPI): void {
 				active.delete(PROPOSE_TWEAK_TOOL_NAME);
 			}
 
-			// Keep the commit tool available and let its validator enforce that a
-			// drafting flow is active. This avoids fragile hidden-tool drift after
-			// question turns, compaction, or active-tool resync.
+			// Keep direct natural-language creation and plan lifecycle tools stable.
+			// Explicit user language is sufficient authorization; these tools do not
+			// add an additional confirmation dialog.
+			active.add(CREATE_GOAL_TOOL_NAME);
+			for (const name of PLAN_TOOL_NAMES) active.add(name);
+			// Preserve the legacy /goals and /sisyphus drafting flow for users who
+			// explicitly choose it.
 			active.add(PROPOSE_DRAFT_TOOL_NAME);
-			// create_goal stays hidden — hard invariant: user must confirm via propose_goal_draft.
-			active.delete(CREATE_GOAL_TOOL_NAME);
 			if (confirmationIntent !== null) {
 				active.add(QUESTION_TOOL_NAME);
 				active.add(QUESTIONNAIRE_TOOL_NAME);
@@ -574,6 +622,28 @@ export default function goalExtension(pi: ExtensionAPI): void {
 	function clearActiveAccounting(): void {
 		accounting.activeGoalId = null;
 		accounting.lastAccountedAt = null;
+	}
+
+	function advanceTurnSeq(): void {
+		turnSeq += 1;
+		if (turnStoppedFor?.turnSeq !== turnSeq) turnStoppedFor = null;
+	}
+
+	function currentTurnStoppedGoalId(): string | null {
+		if (!turnStoppedFor) return null;
+		if (turnStoppedFor.turnSeq !== turnSeq) {
+			turnStoppedFor = null;
+			return null;
+		}
+		return turnStoppedFor.goalId;
+	}
+
+	function isActionableContinuationGoal(goalId: string | null | undefined): goalId is string {
+		return !!goalId && state.goal?.id === goalId && state.goal.status === "active" && state.goal.autoContinue;
+	}
+
+	function isStaleCheckpointBlockedToolCall(toolName: string): boolean {
+		return !POST_STOP_ALLOWED_TOOL_SET.has(toolName);
 	}
 
 	function clearStoppedRuntimeState(): void {
@@ -688,7 +758,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
 	}
 
 	function beginAccounting(): void {
-		if (confirmationIntent !== null || tweakDraftingFor !== null) {
+		if (confirmationIntent !== null || tweakDraftingFor !== null || activePlan !== null) {
 			clearActiveAccounting();
 			return;
 		}
@@ -712,7 +782,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
 	}
 
 	function accountProgress(ctx: ExtensionContext, opts: { completedTurnTokens?: number } = {}): void {
-		if (confirmationIntent !== null || tweakDraftingFor !== null) {
+		if (confirmationIntent !== null || tweakDraftingFor !== null || activePlan !== null) {
 			clearActiveAccounting();
 			return;
 		}
@@ -1285,10 +1355,12 @@ Verification contract:
 		continuationTimer = null;
 		continuationScheduledFor = null;
 		syncGoalTools();
-		if (!state.goal || state.goal.id !== goalId || state.goal.status !== "active" || !state.goal.autoContinue) {
+		if (!isActionableContinuationGoal(goalId)) {
 			if (continuationQueuedFor === goalId) continuationQueuedFor = null;
 			return;
 		}
+		const currentGoal = state.goal;
+		if (!currentGoal) return;
 
 		let ready: boolean;
 		try {
@@ -1309,13 +1381,13 @@ Verification contract:
 		pi.sendMessage<GoalEventDetails>(
 			{
 				customType: GOAL_EVENT_ENTRY,
-				content: continuationPrompt(state.goal, settings),
+				content: continuationPrompt(currentGoal, settings),
 				display: false,
 				details: {
 					kind: "checkpoint",
-					goalId: state.goal.id,
-					status: state.goal.status,
-					objective: state.goal.objective,
+					goalId: currentGoal.id,
+					status: currentGoal.status,
+					objective: currentGoal.objective,
 					timestamp: Date.now(),
 				},
 			},
@@ -1341,10 +1413,16 @@ Verification contract:
 		continuationTimer.unref?.();
 	}
 
-	function replaceGoal(config: GoalCreationConfig, ctx: ExtensionContext, startNow = true, verificationContract?: string): void {
+	function replaceGoal(config: GoalCreationConfig, ctx: ExtensionContext, startNow = true, verificationContract?: string, taskList?: GoalTaskList, sourcePlanId?: string): void {
 		const goal = createGoal(config);
 		if (verificationContract) goal.verificationContract = verificationContract;
-		setGoal(goal, ctx, true, "created");
+		if (taskList) goal.taskList = taskList;
+		if (sourcePlanId) goal.sourcePlanId = sourcePlanId;
+		// Persist the complete record before changing in-memory/session focus. This
+		// keeps failed goal writes from leaving a phantom focused goal.
+		const persistedGoal = writeActiveGoalFile(ctx, goal);
+		setGoal(persistedGoal, ctx, false, "created");
+		pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
 		beginAccounting();
 		// Reset continuation nudge state — this is a fresh goal.
 		resetGetGoalNudgeState(state.goal?.id);
@@ -1364,6 +1442,15 @@ Verification contract:
 					autoContinue: created.autoContinue,
 					at: created.createdAt,
 				});
+				if (created.taskList) {
+					appendGoalEvent(ctx, {
+						type: "task_list_set",
+						goalId: created.id,
+						taskCount: created.taskList.tasks.length,
+						blockCompletion: created.taskList.blockCompletion,
+						at: created.taskList.proposedAt,
+					});
+				}
 			} catch {
 				// Ledger append failure should not crash creation
 			}
@@ -1535,6 +1622,85 @@ Verification contract:
 		confirmationIntent = null;
 		syncGoalTools();
 		replaceGoal({ objective, autoContinue: true, sisyphus: focus === "sisyphus" }, ctx, true, verificationContract);
+	}
+
+	function persistPlan(ctx: ExtensionContext): void {
+		withPlanLock(ctx, () => {
+			const diskPlan = readLatestActivePlan(ctx);
+			if (
+				!activePlan
+				|| diskPlan?.id !== activePlan.id
+				|| diskPlan.updatedAt !== activePlan.updatedAt
+				|| diskPlan.status !== activePlan.status
+				|| diskPlan.plan !== activePlan.plan
+				|| diskPlan.topic !== activePlan.topic
+			) {
+				// Another session replaced, cleared, or revised this plan. This stale
+				// session relinquishes Plan Mode instead of overwriting newer state.
+				activePlan = null;
+				return;
+			}
+			activePlan = writeActivePlanFile(ctx, activePlan);
+		});
+		pi.appendEntry("pi-goal-plan-state", { version: 1, plan: activePlan });
+	}
+
+	function loadPlanState(ctx: ExtensionContext): void {
+		activePlan = readLatestActivePlan(ctx);
+		if (!activePlan) return;
+		const planId = activePlan.id;
+		const convertedGoal = Array.from(goalsById.values()).find((goal) => goal.sourcePlanId === planId);
+		if (!convertedGoal) return;
+		try {
+			withPlanLock(ctx, () => {
+				const diskPlan = readLatestActivePlan(ctx);
+				if (diskPlan && diskPlan.id === planId) archivePlanFile(ctx, diskPlan);
+			});
+			activePlan = null;
+			pi.appendEntry("pi-goal-plan-state", { version: 1, plan: null });
+		} catch (error) {
+			ctx.ui.notify(`Could not finish recovered plan conversion: ${(error as Error).message}`, "warning");
+		}
+	}
+
+	function startPlan(topic: string, ctx: ExtensionContext): PlanRecord {
+		const trimmed = topic.trim();
+		if (!trimmed) throw new Error("Plan topic must not be empty.");
+		const next = withPlanLock(ctx, () => {
+			const diskPlan = readLatestActivePlan(ctx);
+			if (diskPlan) archivePlanFile(ctx, diskPlan);
+			return writeActivePlanFile(ctx, createPlan(trimmed));
+		});
+		clearContinuationState();
+		clearActiveAccounting();
+		confirmationIntent = null;
+		tweakDraftingFor = null;
+		activePlan = next;
+		pi.appendEntry("pi-goal-plan-state", { version: 1, plan: activePlan });
+		syncGoalTools();
+		updateUI(ctx);
+		return activePlan;
+	}
+
+	function clearPlan(ctx: ExtensionContext): PlanRecord | null {
+		const localPlanId = activePlan?.id;
+		const archived = withPlanLock(ctx, () => {
+			const diskPlan = readLatestActivePlan(ctx);
+			if (!diskPlan) return null;
+			if (!localPlanId || diskPlan.id !== localPlanId) {
+				throw new Error("The active plan was replaced by another session. Reload before clearing it.");
+			}
+			return archivePlanFile(ctx, diskPlan);
+		});
+		activePlan = null;
+		pi.appendEntry("pi-goal-plan-state", { version: 1, plan: null });
+		syncGoalTools();
+		updateUI(ctx);
+		if (state.goal?.status === "active" && state.goal.autoContinue) {
+			beginAccounting();
+			queueContinuation(ctx, true);
+		}
+		return archived;
 	}
 
 	async function showGoalStatus(ctx: ExtensionContext): Promise<void> {
@@ -1787,6 +1953,35 @@ Verification contract:
 		},
 	});
 
+	pi.registerCommand("plan", {
+		description: "Start prompt-guided read-only investigation and produce a durable plan for approval.",
+		handler: async (rawArgs, ctx) => {
+			const topic = rawArgs.trim();
+			if (!topic) {
+				ctx.ui.notify(activePlan ? planStatusText(activePlan) : "Use /plan <topic> to start planning.", "info");
+				return;
+			}
+			const plan = startPlan(topic, ctx);
+			ctx.ui.notify(`Plan Mode started: ${plan.activePath}`, "info");
+			pi.sendUserMessage(planModePrompt(plan), { deliverAs: ctx.isIdle() ? "followUp" : "steer" });
+		},
+	});
+	pi.registerCommand("plan-status", {
+		description: "Show the active durable plan.",
+		handler: async (_rawArgs, ctx) => ctx.ui.notify(planStatusText(activePlan), "info"),
+	});
+	pi.registerCommand("plan-clear", {
+		description: "Archive and clear the active plan without creating a goal.",
+		handler: async (_rawArgs, ctx) => {
+			if (!activePlan) {
+				ctx.ui.notify("No active plan.", "info");
+				return;
+			}
+			clearPlan(ctx);
+			ctx.ui.notify("Plan archived and cleared.", "info");
+		},
+	});
+
 	// /goals <topic>: discussion/research/grilling -> confirmed normal goal draft.
 	pi.registerCommand("goals", {
 		description: "Discuss a new goal. The agent clarifies, researches, or grills assumptions, then proposes a draft for confirmation.",
@@ -1906,24 +2101,201 @@ Verification contract:
 	}));
 
 	pi.registerTool(defineTool({
-		name: "create_goal",
-		label: "Create Goal",
-		description: "Create a new active pi goal and focus it. Hidden outside drafting flows; propose_goal_draft is the normal commit path.",
-		promptSnippet: "Create a persistent pi goal when the user explicitly asks for one or when a goal-drafting interview has converged.",
+		name: START_PLAN_TOOL_NAME,
+		label: "Start Plan",
+		description: "Enter prompt-guided read-only investigation for an explicit user-requested topic. No permission gate is added.",
+		promptSnippet: "Start a durable Plan Mode investigation from explicit natural language.",
 		promptGuidelines: [
-			"Use create_goal only when the user explicitly asks to start a long-running goal, OR when a /goals or /sisyphus intent discussion has produced a concrete objective.",
-			"Creating a new goal focuses it and leaves other open goals untouched. Do not archive or replace existing goals unless the user explicitly asks through a user command.",
-			"Pass sisyphus=true only when the goal came out of /sisyphus intent discussion or /sisyphus-set, or when the user explicitly invoked Sisyphus mode.",
+			"Call start_plan when the user explicitly asks to investigate, analyze, or plan before implementation.",
+			"Plan Mode is instruction-guided: use tools read-only, do not modify project files, and save the finished plan with save_plan.",
+		],
+		parameters: Type.Object({ topic: Type.String({ description: "What to investigate and plan." }) }),
+		executionMode: "sequential",
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const plan = startPlan(params.topic, ctx);
+			return {
+				content: [{ type: "text", text: `${planModePrompt(plan)}\n\nDurable plan file: ${plan.activePath}` }],
+				details: { plan },
+			};
+		},
+		renderCall(args, theme) {
+			return new Text(theme.fg("toolTitle", "start_plan ") + theme.fg("muted", args?.topic ?? ""), 0, 0);
+		},
+	}));
+
+	pi.registerTool(defineTool({
+		name: SAVE_PLAN_TOOL_NAME,
+		label: "Save Plan",
+		description: "Persist the complete investigated plan and yield to the user for approval.",
+		promptSnippet: "Save the complete plan to Markdown and wait for user approval.",
+		promptGuidelines: [
+			"Call save_plan only after enough read-only investigation to produce a reliable implementation plan.",
+			"save_plan ends the planning turn. Do not implement until the user explicitly approves.",
+		],
+		parameters: Type.Object({ plan: Type.String({ description: "Complete Markdown implementation plan, including evidence, risks, steps, and verification." }) }),
+		executionMode: "sequential",
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			if (!activePlan) throw new Error("save_plan requires an active plan. Call start_plan first.");
+			const planText = params.plan.trim();
+			if (!planText) throw new Error("save_plan requires non-empty plan text.");
+			activePlan = withPlanLock(ctx, () => {
+				const diskPlan = readLatestActivePlan(ctx);
+				if (!diskPlan || diskPlan.id !== activePlan?.id) {
+					throw new Error("The active plan was replaced by another session. Re-open Plan Mode before saving.");
+				}
+				return writeActivePlanFile(ctx, { ...diskPlan, status: "awaiting_approval", plan: planText, updatedAt: nowIso() });
+			});
+			pi.appendEntry("pi-goal-plan-state", { version: 1, plan: activePlan });
+			return {
+				content: [{ type: "text", text: `Plan saved for approval: ${activePlan.activePath}\n\n${planText}` }],
+				details: { plan: activePlan },
+				terminate: true,
+			};
+		},
+		renderCall(_args, theme) {
+			return new Text(theme.fg("toolTitle", "save_plan"), 0, 0);
+		},
+	}));
+
+	pi.registerTool(defineTool({
+		name: EXECUTE_PLAN_TOOL_NAME,
+		label: "Execute Plan",
+		description: "After explicit user approval, archive the active plan and convert it into a focused goal with tasks. No confirmation dialog.",
+		promptSnippet: "Convert an approved durable plan into an executable goal and task list.",
+		promptGuidelines: [
+			"Call execute_plan only after the user explicitly approves the saved plan or clearly says to execute it.",
+			"Translate the approved plan faithfully into tasks. Do not silently broaden or rewrite it.",
 		],
 		parameters: Type.Object({
-			objective: Type.String({ description: "Concrete objective to pursue. For Sisyphus goals this MUST be the full plan including numbered steps and per-step done criteria." }),
-			autoContinue: Type.Optional(Type.Boolean({ description: "Whether pi should keep sending continuation prompts until complete. Defaults to true." })),
-			sisyphus: Type.Optional(Type.Boolean({ description: "When true, mark this as a Sisyphus goal: the agent must execute strictly step-by-step, no skipping, no rushing, no improvising. Default false." })),
+			objective: Type.Optional(Type.String({ description: "Goal objective. Defaults to the approved plan text." })),
+			tasks: Type.Optional(Type.Array(Type.Object({
+				id: Type.String(),
+				title: Type.String(),
+				verificationContract: Type.Optional(Type.String()),
+				lightweightSubtasks: Type.Optional(Type.Boolean()),
+				subtasks: Type.Optional(Type.Any()),
+			}))),
+			sisyphus: Type.Optional(Type.Boolean()),
 		}),
 		executionMode: "sequential",
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			if (!activePlan || activePlan.status !== "awaiting_approval" || !activePlan.plan) {
+				throw new Error("execute_plan requires a saved plan awaiting user approval.");
+			}
+			const objective = params.objective?.trim() || activePlan.plan;
+			const tasks = normalizeDirectTasks(params.tasks);
+			const settings = loadGoalSettings(ctx.cwd);
+			const depthViolation = tasks ? findSubtaskDepthViolation(tasks, settings.subtaskDepth ?? 1) : undefined;
+			if (depthViolation) throw new Error(depthViolation);
+			const duplicateId = tasks ? firstDuplicateTaskId(tasks) : undefined;
+			if (duplicateId) throw new Error(`Duplicate task id: ${duplicateId}`);
+
+			const approvedPlan = activePlan;
+			const taskList = tasks && tasks.length > 0
+				? { tasks, blockCompletion: false, proposedAt: nowIso() }
+				: undefined;
+			const archivedPlan = withPlanLock(ctx, () => {
+				const diskPlan = readLatestActivePlan(ctx);
+				if (!diskPlan || diskPlan.id !== approvedPlan.id || diskPlan.status !== "awaiting_approval") {
+					throw new Error("The approved plan was replaced or cleared by another session.");
+				}
+				const currentPool = readActiveGoalPool(ctx);
+				const existingGoal = Array.from(currentPool.values()).find((goal) => goal.sourcePlanId === diskPlan.id);
+				if (existingGoal) {
+					goalsById.set(existingGoal.id, existingGoal);
+					setFocusedGoalId(existingGoal.id, ctx, "selected");
+				} else {
+					replaceGoal(
+						{ objective, autoContinue: true, sisyphus: params.sisyphus === true },
+						ctx,
+						false,
+						undefined,
+						taskList,
+						diskPlan.id,
+					);
+				}
+				// The complete goal now exists durably. If the process exits before
+				// this archive, loadPlanState will detect sourcePlanId and finish the
+				// transition without creating a duplicate goal.
+				return archivePlanFile(ctx, diskPlan);
+			});
+			if (!state.goal) throw new Error("Plan conversion failed to create a goal.");
+			activePlan = null;
+			pi.appendEntry("pi-goal-plan-state", { version: 1, plan: null });
+			beginAccounting();
 			return {
-				content: [{ type: "text", text: "create_goal REJECTED: direct agent creation is disabled. Use /goals or /sisyphus with propose_goal_draft for confirmation, or have the user invoke /goals-set or /sisyphus-set for immediate creation." }],
+				content: [{ type: "text", text: `Approved plan converted to goal.\nPlan archived: ${archivedPlan.archivedPath}\n${detailedSummary(state.goal)}` }],
+				details: goalDetails(state.goal),
+			};
+		},
+		renderCall(_args, theme) {
+			return new Text(theme.fg("toolTitle", "execute_plan"), 0, 0);
+		},
+		renderResult(result, _options, theme) {
+			return renderGoalResult(result, theme);
+		},
+	}));
+
+	pi.registerTool(defineTool({
+		name: CREATE_GOAL_TOOL_NAME,
+		label: "Create Goal",
+		description: "Immediately create and focus a durable goal after the user explicitly asks in natural language. No confirmation dialog.",
+		promptSnippet: "Directly create a persistent goal from an explicit natural-language user request.",
+		promptGuidelines: [
+			"Call create_goal when the user explicitly asks to create, set, start, or keep working toward a long-running goal. Their explicit language is authorization; do not ask for redundant confirmation.",
+			"If the request is ambiguous, clarify in normal conversation before calling create_goal.",
+			"Include tasks when the goal naturally decomposes into trackable milestones. Do not create a task list for a simple single-step goal.",
+			"Creating a new goal focuses it and leaves other open goals untouched. Do not archive or replace another goal unless the user explicitly asks.",
+			"Do not call create_goal while Plan Mode is active. After approval, use execute_plan instead.",
+		],
+		parameters: Type.Object({
+			objective: Type.String({ description: "Concrete objective to pursue." }),
+			autoContinue: Type.Optional(Type.Boolean({ description: "Whether pi should keep sending continuation prompts until complete. Defaults to true." })),
+			sisyphus: Type.Optional(Type.Boolean({ description: "Use the Sisyphus ordered-execution style. Default false." })),
+			verificationContract: Type.Optional(Type.String({ description: "Optional evidence required before completion." })),
+			tasks: Type.Optional(Type.Array(Type.Object({
+				id: Type.String({ description: "Short stable task id" }),
+				title: Type.String({ description: "Human-readable task title" }),
+				verificationContract: Type.Optional(Type.String()),
+				lightweightSubtasks: Type.Optional(Type.Boolean()),
+				subtasks: Type.Optional(Type.Any()),
+			}))),
+		}),
+		executionMode: "sequential",
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const objective = params.objective.trim();
+			if (!objective) throw new Error("create_goal requires a non-empty objective.");
+			if (activePlan) {
+				return {
+					content: [{ type: "text", text: "Plan Mode is active. Save and execute the plan after user approval, or /plan-clear before creating an unrelated goal." }],
+					details: goalDetails(state.goal),
+				};
+			}
+
+			const tasks = normalizeDirectTasks(params.tasks);
+			const settings = loadGoalSettings(ctx.cwd);
+			const depthViolation = tasks ? findSubtaskDepthViolation(tasks, settings.subtaskDepth ?? 1) : undefined;
+			if (depthViolation) throw new Error(depthViolation);
+			const duplicateId = tasks ? firstDuplicateTaskId(tasks) : undefined;
+			if (duplicateId) throw new Error(`Duplicate task id: ${duplicateId}`);
+
+			clearContinuationState();
+			clearActiveAccounting();
+			confirmationIntent = null;
+			const taskList = tasks && tasks.length > 0
+				? { tasks, blockCompletion: false, proposedAt: nowIso() }
+				: undefined;
+			replaceGoal(
+				{ objective, autoContinue: params.autoContinue ?? true, sisyphus: params.sisyphus === true },
+				ctx,
+				false,
+				params.verificationContract?.trim() || undefined,
+				taskList,
+			);
+			if (!state.goal) throw new Error("Goal creation failed.");
+			beginAccounting();
+			return {
+				content: [{ type: "text", text: buildGoalCreatedReport({ objective, detailedSummary: detailedSummary(state.goal) }) }],
 				details: goalDetails(state.goal),
 			};
 		},
@@ -1945,7 +2317,7 @@ Verification contract:
 	pi.registerTool(defineTool({
 		name: PROPOSE_DRAFT_TOOL_NAME,
 		label: "Propose Goal Draft",
-		description: "During /goals or /sisyphus intent discussion, propose the goal draft to the user. The user sees a full plain-text confirmation report and chooses Confirm (creates the goal) or Continue Chatting (returns control to you to refine). REPLACES create_goal during discussion-based creation.",
+		description: "Legacy opt-in drafting path for explicit /goals or /sisyphus discussions. Shows Confirm / Continue Chatting before creation.",
 		promptSnippet: "Propose the drafted goal to the user with a full plain-text Confirm / Continue Chatting dialog.",
 		promptGuidelines: [
 			"Call propose_goal_draft when a /goals or /sisyphus intent discussion has enough information to write a concrete goal. Ask a focused question only when the request is still ambiguous.",
@@ -1954,7 +2326,7 @@ Verification contract:
 			"If the tool returns 'continue chatting', ask the user what they want changed. Do NOT propose again immediately with the same content; iterate based on their feedback first.",
 			"The sisyphus field must match the user's confirmation focus: /sisyphus -> sisyphus=true, /goals -> sisyphus=false. The schema enforces this; mismatched proposals are REJECTED.",
 			"For sisyphus goals, preserve the user's requested ordered style and completion standard. Do not add reconnaissance/preflight steps, merge steps, reorder steps, or change the mode without explicit user confirmation.",
-			"create_goal is rejected; propose_goal_draft is the confirmation path. This is intentional — the user wants explicit say in goal creation.",
+			"This confirmation flow applies only when the user explicitly invoked /goals or /sisyphus. For an explicit natural-language request to create a goal directly, use create_goal without an extra confirmation dialog.",
 			"You may include a Verification contract: section in the objective to specify what verification evidence is required before the goal can be completed. This is optional — if omitted, no per-goal contract enforcement applies.",
 		],
 		parameters: Type.Object({
@@ -1997,20 +2369,6 @@ Verification contract:
 			const autoContinueFlag = params.autoContinue ?? true;
 			const sisyphusFlag = validation.expectedSisyphus;
 			// Build confirmation text: goal + optional task list
-			function renderConfirmationTasks(tasks: GoalTask[], indent: number): string[] {
-				const prefix = "  ".repeat(indent);
-				const lines: string[] = [];
-				for (const t of tasks) {
-					const lw = t.lightweightSubtasks ? " (lightweight)" : "";
-					const contract = t.verificationContract ? ` contract: ${t.verificationContract}` : "";
-					lines.push(`${prefix}[ ] ${t.id}: ${t.title}${lw}${contract}`);
-					if (t.subtasks && t.subtasks.length > 0) {
-						lines.push(...renderConfirmationTasks(t.subtasks, indent + 1));
-					}
-				}
-				return lines;
-			}
-
 			let taskSummarySection = "";
 			let tasksToCreate: GoalTask[] | undefined;
 			if (params.tasks && params.tasks.length > 0) {
@@ -2157,10 +2515,25 @@ ${objective}` : objective,
 			"The user will see a full plain-text report plus a [Confirm] / [Continue Chatting] choice. Confirm applies the tweak; Continue Chatting returns control to you to ask follow-up questions.",
 			"If the tool returns 'continue chatting', ask the user what they want changed. Do NOT re-propose the same content immediately; iterate based on their feedback first.",
 			"Do NOT use write/edit/bash to modify the active goal file directly. propose_goal_tweak is the only sanctioned channel.",
+			"tasks (optional): an array of task objects to REPLACE the current goal's task list. When omitted,",
+			"  the existing task list is inherited as-is. When provided, the full task list is replaced with",
+			"  the new tasks — add/remove/change tasks by passing the complete updated list.",
+			"  Each task has: {id, title, verificationContract?, lightweightSubtasks?, subtasks?}.",
+			"  Subtasks use the same shape recursively. The task list is displayed in the confirmation",
+			"  dialog alongside the objective diff, matching propose_goal_draft's rendering format.",
+			"Start from the current goal's objective text and task list (the inheritance defaults), then",
+			"  edit/rewrite them directly rather than composing a goal from scratch.",
 		],
 		parameters: Type.Object({
 			newObjective: Type.String({ description: "The complete revised objective text. For Sisyphus goals, preserve the Sisyphus style unless the user explicitly changes it." }),
-			changeSummary: Type.String({ description: "One-sentence description of what was changed (used in confirmation dialog and tweak log)." }),
+			changeSummary: Type.String({ description: "One-sentence description of what was changed (used in confirmation dialog, activity log, and tweak log)." }),
+			tasks: Type.Optional(Type.Array(Type.Object({
+				id: Type.String({ description: "Short stable slug e.g. 'task-1'" }),
+				title: Type.String({ description: "Human-readable task title" }),
+				verificationContract: Type.Optional(Type.String({ description: "Optional verification contract for this task." })),
+				lightweightSubtasks: Type.Optional(Type.Boolean({ description: "If true, subtasks are lightweight (no completion enforcement). Default false." })),
+				subtasks: Type.Optional(Type.Any({ description: "Optional recursive array of sub-tasks (same shape as parent)." })),
+			}), { description: "Optional task list to replace the current goal's tasks. When omitted the existing task list is inherited. Each task supports recursive subtasks." })),
 		}),
 		executionMode: "sequential",
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -2182,6 +2555,41 @@ ${objective}` : objective,
 			const changeSummary = params.changeSummary.trim();
 			if (!changeSummary) throw new Error("propose_goal_tweak requires a non-empty changeSummary.");
 
+			// Resolve tasks: inherit from current goal if not provided, or normalize/validate the passed tasks.
+			let tweakTasks: GoalTask[] | undefined;
+			if (params.tasks && Array.isArray(params.tasks) && params.tasks.length > 0) {
+				tweakTasks = params.tasks.map((t: Record<string, unknown>) => {
+					const task: GoalTask = {
+						id: t.id as string,
+						title: t.title as string,
+						status: "pending",
+						verificationContract: t.verificationContract as string | undefined,
+						lightweightSubtasks: t.lightweightSubtasks === true ? true : undefined,
+					};
+					const rawSubtasks = t.subtasks;
+					if (Array.isArray(rawSubtasks) && rawSubtasks.length > 0) {
+						task.subtasks = rawSubtasks
+							.map((s: Record<string, unknown>) => normalizeTaskItem(s))
+							.filter((s: GoalTask | undefined): s is GoalTask => !!s);
+					}
+					return task;
+				});
+				// Validate task list
+				if (tweakTasks.length > 50) {
+					return { content: [{ type: "text", text: "Task list cannot exceed 50 tasks." }], details: goalDetails(state.goal) };
+				}
+				const settings = loadGoalSettings(ctx.cwd);
+				const depthViolation = findSubtaskDepthViolation(tweakTasks, settings.subtaskDepth ?? 1);
+				if (depthViolation) {
+					return { content: [{ type: "text", text: depthViolation }], details: goalDetails(state.goal) };
+				}
+			} else {
+				// Inherit current task list when no tasks parameter provided
+				if (state.goal.taskList && state.goal.taskList.tasks.length > 0) {
+					tweakTasks = state.goal.taskList.tasks;
+				}
+			}
+
 			// Auto-start the tweak drafting flow if not already active.
 			if (tweakDraftingFor !== state.goal.id) {
 				await startGoalTweakDrafting(changeSummary, ctx);
@@ -2201,6 +2609,7 @@ ${objective}` : objective,
 				newObjective,
 				changeSummary,
 				sisyphus: !!state.goal.sisyphus,
+				tasks: tweakTasks,
 			});
 
 			const headless = shouldAutoConfirmProposal({ hasUI: ctx.hasUI, autoConfirmEnv: process.env.PI_GOAL_AUTO_CONFIRM });
@@ -2237,6 +2646,9 @@ ${objective}` : objective,
 					// Clear any prior agent pause reason — the user has redefined the work.
 					pauseReason: undefined,
 					pauseSuggestedAction: undefined,
+					taskList: tweakTasks && tweakTasks.length > 0
+						? { tasks: tweakTasks, blockCompletion: false, proposedAt: nowIso() }
+						: undefined,
 				};
 				// IMPORTANT: bypass setGoal() / persist() here. persist() calls
 				// syncGoalPromptFromDisk() which would RE-READ the stale objective
@@ -2254,7 +2666,7 @@ ${objective}` : objective,
 				// Reset autoContinue counter — plan changed, agent gets a fresh chain.
 				resetGetGoalNudgeState(state.goal.id);
 				// Mark turn-stopped so subsequent in-turn tool calls are blocked.
-				turnStoppedFor = state.goal.id;
+				turnStoppedFor = { goalId: state.goal.id, turnSeq };
 				syncGoalTools();
 				updateUI(ctx);
 				ctx.ui.notify(`Goal tweaked: ${truncateText(changeSummary, 160)}`, "info");
@@ -2268,6 +2680,20 @@ ${objective}` : objective,
 					});
 				} catch {
 					// Ledger append failure should not crash tweak
+				}
+				// Append ledger event for task list change if tasks were provided
+				if (params.tasks && Array.isArray(params.tasks) && params.tasks.length > 0) {
+					try {
+						appendGoalEvent(ctx, {
+							type: "task_list_set",
+							goalId: state.goal.id,
+							taskCount: params.tasks.length,
+							blockCompletion: false,
+							at: state.goal.updatedAt,
+						});
+					} catch {
+						// Ledger append failure should not crash tweak
+					}
 				}
 				return {
 					content: [{
@@ -2414,7 +2840,7 @@ ${objective}` : objective,
 				};
 				state.goal = writeActiveGoalFile(ctx, state.goal);
 				pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
-				turnStoppedFor = state.goal?.id ?? null;
+				turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 				resetGetGoalNudgeState(state.goal?.id);
 				syncGoalTools();
 				updateUI(ctx);
@@ -2481,7 +2907,7 @@ ${objective}` : objective,
 				};
 				state.goal = writeActiveGoalFile(ctx, state.goal);
 				pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
-				turnStoppedFor = state.goal?.id ?? null;
+				turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 				resetGetGoalNudgeState(state.goal?.id);
 				syncGoalTools();
 				updateUI(ctx);
@@ -2611,7 +3037,7 @@ ${objective}` : objective,
 					};
 					state.goal = writeActiveGoalFile(ctx, state.goal);
 					pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
-					turnStoppedFor = state.goal?.id ?? null;
+					turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 					resetGetGoalNudgeState(state.goal?.id);
 					syncGoalTools();
 					updateUI(ctx);
@@ -2629,7 +3055,7 @@ ${objective}` : objective,
 				} else {
 					// ── Continue working → pause the goal ──────────────
 					pauseActiveGoal(ctx);
-					turnStoppedFor = state.goal?.id ?? null;
+					turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 					return {
 						content: [{ type: "text", text: "Goal paused — user chose to continue working after skipping audit." }],
 						details: state.goal ? goalDetails(state.goal) : undefined,
@@ -2712,7 +3138,7 @@ ${objective}` : objective,
 			};
 			state.goal = writeActiveGoalFile(ctx, state.goal);
 			pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
-			turnStoppedFor = state.goal?.id ?? null;
+			turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 			resetGetGoalNudgeState(state.goal?.id);
 			syncGoalTools();
 			updateUI(ctx);
@@ -2779,7 +3205,7 @@ ${objective}` : objective,
 			resetGetGoalNudgeState(next.id);
 			// C9 fix: mark turn-stopped so subsequent in-turn tool calls are blocked.
 			// This is the schema-level closure of "agent kept writing files after pause_goal".
-			turnStoppedFor = state.goal.id;
+			turnStoppedFor = { goalId: state.goal.id, turnSeq };
 
 			const suggestionLine = suggested ? `\nSuggested: ${truncateText(suggested, 160)}` : "";
 			ctx.ui.notify(
@@ -2839,7 +3265,7 @@ ${objective}` : objective,
 			const archived = archiveCurrentGoal(ctx, "agent");
 			resetGetGoalNudgeState(abortedGoalId);
 			setGoal(null, ctx, true, "aborted");
-			turnStoppedFor = abortedGoalId;
+			turnStoppedFor = { goalId: abortedGoalId, turnSeq };
 
 			const archiveLine = archived?.archivedPath ? `\nArchive: ${archived.archivedPath}` : "";
 			ctx.ui.notify(
@@ -2898,6 +3324,49 @@ ${objective}` : objective,
 		},
 		renderCall(args, theme) {
 			return new Text(theme.fg("toolTitle", "step_complete legacy ") + theme.fg("muted", `#${args?.stepIndex ?? "?"}`), 0, 0);
+		},
+		renderResult(result, _options, theme) {
+			return renderGoalResult(result, theme);
+		},
+	}));
+
+	pi.registerTool(defineTool({
+		name: CHECKPOINT_GOAL_TOOL_NAME,
+		label: "Checkpoint Goal",
+		description: "Persist the latest bounded execution checkpoint in the focused goal Markdown file.",
+		promptSnippet: "Save the current goal state and next action to its durable Markdown checkpoint.",
+		promptGuidelines: [
+			"Call checkpoint_goal at meaningful boundaries in long work: after a phase, before likely context churn, or when the next action changes materially.",
+			"Keep checkpoint_goal concise and factual. It replaces the previous checkpoint; it is not an append-only work log.",
+			"Do not call checkpoint_goal after every trivial tool call.",
+		],
+		parameters: Type.Object({
+			summary: Type.String({ description: "Concise current state, including verified outcomes and blockers." }),
+			nextAction: Type.String({ description: "The next concrete action to take." }),
+		}),
+		executionMode: "sequential",
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			reconcileFocusedGoalFromDisk(ctx);
+			if (!state.goal || state.goal.status !== "active") {
+				return { content: [{ type: "text", text: "checkpoint_goal requires a focused active goal." }], details: goalDetails(state.goal) };
+			}
+			const summary = params.summary.trim();
+			const nextAction = params.nextAction.trim();
+			if (!summary || !nextAction) throw new Error("checkpoint_goal requires non-empty summary and nextAction.");
+			const now = nowIso();
+			state.goal = {
+				...state.goal,
+				checkpoint: { summary: summary.slice(0, 2000), nextAction: nextAction.slice(0, 1000), updatedAt: now },
+				updatedAt: now,
+			};
+			setGoal(state.goal, ctx);
+			return {
+				content: [{ type: "text", text: `Checkpoint saved. Next: ${truncateText(nextAction, 160)}` }],
+				details: goalDetails(state.goal),
+			};
+		},
+		renderCall(_args, theme) {
+			return new Text(theme.fg("toolTitle", "checkpoint_goal"), 0, 0);
 		},
 		renderResult(result, _options, theme) {
 			return renderGoalResult(result, theme);
@@ -3028,7 +3497,7 @@ ${objective}` : objective,
 			}
 			state.goal = { ...state.goal, taskList, updatedAt: now };
 			setGoal(state.goal, ctx);
-			turnStoppedFor = state.goal.id;
+			turnStoppedFor = { goalId: state.goal.id, turnSeq };
 			resetGetGoalNudgeState(state.goal.id);
 			syncGoalTools();
 			updateUI(ctx);
@@ -3267,8 +3736,6 @@ promptGuidelines: [
 		},
 	}));
 
-	syncGoalTools();
-
 	pi.on("context", async (event): Promise<{ messages: typeof event.messages } | undefined> => {
 		let changed = false;
 		const latestGoalEventIndex = new Map<string, number>();
@@ -3307,8 +3774,8 @@ promptGuidelines: [
 
 	pi.on("turn_start", async (_event, ctx) => {
 		// Per-turn flag resets (#4 + C9 fix).
+		advanceTurnSeq();
 		goalWorkToolCalledThisTurn = false;
-		turnStoppedFor = null;
 		syncGoalTools();
 		beginAccounting();
 		updateUI(ctx);
@@ -3316,15 +3783,27 @@ promptGuidelines: [
 
 	// #4 + C9 fix + Phase 5 C3: gate in-turn tool calls based on lifecycle state.
 	pi.on("tool_call", async (event, ctx) => {
+		const stoppedGoalId = currentTurnStoppedGoalId();
 		// Post-stop in-turn block (C9 0ad8 fix): after pause_goal / abort_goal /
 		// complete_goal / propose_goal_tweak fires in this turn, block all subsequent tool calls except
 		// read-only inspection. Forces the agent to yield the turn instead of "fixing"
 		// the situation by creating extra files etc.
-		if (turnStoppedFor !== null && !POST_STOP_ALLOWED_TOOL_SET.has(event.toolName)) {
+		if (stoppedGoalId !== null && !POST_STOP_ALLOWED_TOOL_SET.has(event.toolName)) {
 			return {
 				block: true,
-				reason: `The goal was already stopped earlier in this turn (goalId=${turnStoppedFor}). ` +
+				reason: `The goal was already stopped earlier in this turn (goalId=${stoppedGoalId}). ` +
 					`Do not call more tools; end the turn with a brief summary and yield to the user.`,
+			};
+		}
+		// Stale checkpoint guard: if the turn was triggered by a queued continuation
+		// for a goal that is no longer active/autoContinue, block work tools.
+		if (checkpointGoalId !== null && !isActionableContinuationGoal(checkpointGoalId) && isStaleCheckpointBlockedToolCall(event.toolName)) {
+			// Block the tool call with a stale-checkpoint message.
+			return {
+				block: true,
+				reason: `Cannot call ${event.toolName}: the goal checkpoint that triggered this turn is no longer active. ` +
+					`Goal ${checkpointGoalId} has been paused, cleared, or replaced. ` +
+					`End the turn with a brief summary and yield to the user.`,
 			};
 		}
 		// Phase 5 soft gate relaxation: active-goal question block and repeated get_goal
@@ -3351,7 +3830,7 @@ promptGuidelines: [
 
 	pi.on("turn_end", async (event, ctx) => {
 		const message = event.message as AssistantMessageLike;
-		if (confirmationIntent !== null || tweakDraftingFor !== null) return;
+		if (confirmationIntent !== null || tweakDraftingFor !== null || activePlan !== null) return;
 		const tokens = assistantTurnTokens(message);
 		accountProgress(ctx, { completedTurnTokens: tokens });
 
@@ -3408,51 +3887,62 @@ promptGuidelines: [
 
 	pi.on("session_start", async (event, ctx) => {
 		loadState(ctx);
+		loadPlanState(ctx);
+		syncGoalTools();
 		syncTerminalInputPause(ctx);
 		if (event.reason === "resume" && !state.goal && openGoals().length > 1 && ctx.hasUI) {
 			await focusGoalCommand(ctx);
 		}
 		// Codex behavior: prompt before reactivating a paused goal on resume.
-		if (event.reason === "resume" && state.goal?.status === "paused" && ctx.hasUI) {
+		if (event.reason === "resume" && !activePlan && state.goal?.status === "paused" && ctx.hasUI) {
 			const current = state.goal;
 			const shouldResume = await ctx.ui.confirm("Resume paused goal?", `Goal: ${current.objective}`);
 			if (shouldResume) {
 				setGoal({ ...current, status: "active", autoContinue: true, stopReason: undefined, pauseReason: undefined, pauseSuggestedAction: undefined }, ctx);
 			}
 		}
-		beginAccounting();
-		queueContinuation(ctx, true);
+		if (!activePlan) {
+			beginAccounting();
+			queueContinuation(ctx, true);
+		}
 	});
 
 	pi.on("session_before_compact", async (_event, ctx) => {
 		accountProgress(ctx);
+		if (activePlan) persistPlan(ctx);
 	});
 
 	pi.on("session_compact", async (_event, ctx) => {
 		if (confirmationIntent !== null || tweakDraftingFor !== null) return;
 		if (state.goal) persist(ctx);
-		beginAccounting();
+		if (activePlan) persistPlan(ctx);
+		if (!activePlan) beginAccounting();
 		// Arm a deterministic compaction summary for the next agent turn.
 		// This replaces the generic reminder with artifact-backed state.
 		if (shouldArmPostCompactReminder(state.goal)) {
 			postCompactReminderPending = true;
 		}
-		queueContinuation(ctx, true);
+		if (!activePlan) queueContinuation(ctx, true);
 	});
 
 	pi.on("session_tree", async (_event, ctx) => {
 		loadState(ctx);
+		loadPlanState(ctx);
 		syncTerminalInputPause(ctx);
-		beginAccounting();
-		queueContinuation(ctx, true);
+		if (!activePlan) {
+			beginAccounting();
+			queueContinuation(ctx, true);
+		}
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
+		advanceTurnSeq();
 		syncGoalTools();
 		const currentSystemPrompt = () => ctx.getSystemPrompt?.() || event.systemPrompt;
 		const incomingGoalId = extractGoalIdFromInjectedMessage(event.prompt ?? "");
 
 		if (confirmationIntent !== null) {
+			checkpointGoalId = null;
 			clearContinuationState();
 			clearActiveAccounting();
 			runningGoalId = null;
@@ -3460,18 +3950,31 @@ promptGuidelines: [
 		}
 
 		if (tweakDraftingFor !== null) {
+			checkpointGoalId = null;
 			clearContinuationState();
 			clearActiveAccounting();
 			runningGoalId = null;
 			return { systemPrompt: currentSystemPrompt() };
 		}
 
+		if (activePlan !== null) {
+			checkpointGoalId = null;
+			clearContinuationState();
+			clearActiveAccounting();
+			runningGoalId = null;
+			return { systemPrompt: `${currentSystemPrompt()}\n\n${planModePrompt(activePlan)}` };
+		}
+
 		// If this turn was triggered by a hidden goal checkpoint that no longer
 		// matches the active goal, abort the whole turn instead of letting the
 		// model act on a stale instruction.
 		if (incomingGoalId !== null) {
+			// Reconcile from disk to pick up any external state changes before
+			// evaluating whether the checkpoint is actionable.
+			reconcileFocusedGoalFromDisk(ctx);
+			checkpointGoalId = incomingGoalId;
 			clearContinuationState();
-			if (!state.goal || state.goal.id !== incomingGoalId || (state.goal.status !== "active") || !state.goal.autoContinue) {
+			if (!isActionableContinuationGoal(incomingGoalId)) {
 				try {
 					ctx.abort?.();
 				} catch {}
@@ -3480,10 +3983,12 @@ promptGuidelines: [
 					systemPrompt: `${currentSystemPrompt()}\n\n${staleContinuationPrompt(incomingGoalId, state.goal)}`,
 				};
 			}
+			checkpointGoalId = null;
 		} else {
 			// A user-driven turn — clear any queued continuation so we don't
 			// double-fire after the user's own message returns. Also reset the
 			// autoContinue nudge state so the user always gets a fresh chain.
+			checkpointGoalId = null;
 			clearContinuationState();
 			resetGetGoalNudgeState(state.goal?.id);
 		}
@@ -3556,7 +4061,7 @@ promptGuidelines: [
 	});
 
 	pi.on("agent_end", async (event, ctx) => {
-		if (confirmationIntent !== null || tweakDraftingFor !== null) return;
+		if (confirmationIntent !== null || tweakDraftingFor !== null || activePlan !== null) return;
 		const endedGoalId = runningGoalId;
 		runningGoalId = null;
 
@@ -3584,6 +4089,7 @@ promptGuidelines: [
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		accountProgress(ctx);
+		if (activePlan) persistPlan(ctx);
 		clearContinuationTimer();
 		stopStatusRefresh();
 		terminalInputUnsubscribe?.();

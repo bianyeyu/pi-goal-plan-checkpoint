@@ -36,6 +36,19 @@ test("buildGoalCompactSummary includes status, objective, usage, and recent even
   assert.match(summary, /resumed: user/);
 });
 
+test("buildGoalCompactSummary includes the latest durable checkpoint", () => {
+  const summary = buildGoalCompactSummary(goal({
+    checkpoint: {
+      summary: "Repository survey complete",
+      nextAction: "Implement direct goal creation",
+      updatedAt: "2026-07-20T12:00:00.000Z",
+    },
+  }), []);
+  assert.match(summary, /Checkpoint: Repository survey complete/);
+  assert.match(summary, /Next action: Implement direct goal creation/);
+  assert.match(summary, /2026-07-20T12:00:00.000Z/);
+});
+
 test("buildGoalCompactSummary includes auditor rejection", () => {
   const g = goal({ id: "g1" });
   const events: GoalLedgerEvent[] = [

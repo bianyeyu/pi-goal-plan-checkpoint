@@ -74,6 +74,16 @@ export function taskListBlock(goal: GoalRecord, settings?: GoalSettings): string
  * Render a VERIFICATION CONTRACT section for the agent's prompts.
  * This is shown when the goal has a verificationContract defined.
  */
+export function checkpointBlock(goal: GoalRecord): string {
+	if (!goal.checkpoint) return "";
+	return [
+		`[DURABLE CHECKPOINT — ${goal.checkpoint.updatedAt}]`,
+		`Current: ${goal.checkpoint.summary}`,
+		`Next action: ${goal.checkpoint.nextAction}`,
+		"Treat this as the latest durable execution state. Verify it against current artifacts before relying on it.",
+	].join("\n");
+}
+
 export function verificationContractBlock(goal: GoalRecord, settings?: GoalSettings): string {
 	if (settings?.disableContracts) return "";
 	if (!goal.verificationContract?.trim()) return "";
@@ -121,16 +131,18 @@ export function sisyphusDisciplineBlock(goal: GoalRecord): string {
 export function goalPrompt(goal: GoalRecord, settings?: GoalSettings): string {
 	const taskBlock = taskListBlock(goal, settings);
 	const taskInjection = taskBlock ? `\n${taskBlock}` : "";
+	const checkpoint = checkpointBlock(goal);
+	const checkpointInjection = checkpoint ? `\n${checkpoint}` : "";
 	const contractBlock = verificationContractBlock(goal, settings);
 	const contractInjection = contractBlock ? `\n${contractBlock}` : "";
-	return `[PI GOAL ACTIVE goalId=${goal.id}]${taskInjection}${contractInjection}
+	return `[PI GOAL ACTIVE goalId=${goal.id}]${taskInjection}${checkpointInjection}${contractInjection}
 Status: ${statusLabel(goal)}
 
 ${untrustedObjectiveBlock(goal)}
 
 Available work tools for pursuing the active goal include write, read, bash, and edit. Use those tools directly for file and shell work; do not call get_goal repeatedly to discover tools.
 
-If the objective naturally decomposes into trackable milestones, you MUST include the task list in the tasks parameter of propose_goal_draft so the user can accept both goal and tasks in a single confirmation dialog. Do NOT propose the goal without tasks and then call propose_task_list separately. For simple single-step goals, no task list is required.
+When creating a goal directly from explicit natural language, include its initial task list in create_goal when it naturally decomposes into trackable milestones. The legacy /goals and /sisyphus drafting path may include tasks in propose_goal_draft. For simple single-step goals, no task list is required.
 
 If a task list already exists, only restructure it when the user asks or the goal structurally changes — do not restructure autonomously.
 
@@ -162,6 +174,7 @@ Goal evolution: if the user gives requirements, feedback, or corrections that di
 
 export function continuationPrompt(goal: GoalRecord, settings?: GoalSettings): string {
 	const taskBlock = taskListBlock(goal, settings);
+	const checkpoint = checkpointBlock(goal);
 	const contractBlock = verificationContractBlock(goal, settings);
 	return [
 		// Phase 5 C1: structured outer marker (pi-codex-goal pattern).
@@ -173,6 +186,7 @@ export function continuationPrompt(goal: GoalRecord, settings?: GoalSettings): s
 		"",
 		untrustedObjectiveBlock(goal),
 		...(taskBlock ? ["", taskBlock] : []),
+		...(checkpoint ? ["", checkpoint] : []),
 		...(contractBlock ? ["", contractBlock] : []),
 		"",
 		"Available work tools for pursuing the active goal include write, read, bash, and edit. Use those tools directly for file and shell work; do not call get_goal repeatedly to discover tools.",
@@ -238,6 +252,9 @@ export function goalTweakDraftingPrompt(current: GoalRecord, hint: string): stri
 		"<current_objective>",
 		promptSafeObjective(current.objective),
 		"</current_objective>",
+		...(current.taskList && current.taskList.tasks.length > 0
+			? ["", taskListBlock(current), ""]
+			: []),
 		`Sisyphus mode: ${sisyphusOn ? "on (prompt/criteria style)" : "off"}`,
 		"",
 		"User's tweak hint (may be empty):",
@@ -246,6 +263,9 @@ export function goalTweakDraftingPrompt(current: GoalRecord, hint: string): stri
 		"</tweak_hint>",
 		"",
 		"Drafting protocol:",
+		"- Start from the EXISTING goal — you are editing the current goal, not writing from scratch.",
+		"  The current objective (above) and task list (if any) are your starting point. Edit/rewrite",
+		"  them directly, preserving what works and changing what needs to change.",
 		"- Apply common sense: if the hint is fully self-explanatory, acknowledge in one sentence and apply the tweak immediately. Do not invent unnecessary questions.",
 		"- Otherwise ask focused questions (1-3 rounds) to clarify exactly what to change. Prefer numbered options or yes/no.",
 		"- Do NOT call create_goal (a goal already exists).",
@@ -264,6 +284,10 @@ export function goalTweakDraftingPrompt(current: GoalRecord, hint: string): stri
 			? " === Sisyphus Goal === block (Objective / Success criteria / Boundaries / Constraints / If blocked / Sisyphus reminder)."
 			: " === Goal === block (Objective / Success criteria / Boundaries / Constraints / If blocked)."),
 		"   - changeSummary: one sentence describing what changed.",
+		"   - tasks (optional): an array of task objects to REPLACE the current goal's task list. If omitted,",
+		"     the existing task list is inherited as-is. If you need to add/remove/change tasks, pass the",
+		"     full updated task list here. Each task has {id, title, verificationContract?, lightweightSubtasks?, subtasks?}.",
+		"     Subtasks use the same shape recursively.",
 		"2. propose_goal_tweak opens the user's Confirm / Continue Chatting dialog.",
 		"   - Confirm applies the tweak. Stop; the next continuation will arrive automatically if the goal is active.",
 		"   - Continue Chatting means the drafting stays active — ask the user what they want changed, then revise and call propose_goal_tweak again.",

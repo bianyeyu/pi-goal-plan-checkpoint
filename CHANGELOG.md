@@ -8,6 +8,21 @@ with the `0.x` prefix indicating pre-1.0 development.
 
 ---
 
+## [0.19.0-daji.1] — 2026-07-20
+
+### Added
+
+- Direct natural-language `create_goal` with optional initial task tree and no redundant confirmation dialog.
+- Prompt-guided Plan Mode with durable `.pi/plans/` Markdown, explicit approval, and plan-to-goal conversion.
+- Bounded `checkpoint_goal` state in active goal Markdown and post-compaction prompts.
+- Cross-session plan locking, stale-session conflict detection, and crash-consistent `sourcePlanId` conversion recovery.
+
+### Fixed
+
+- Disposed isolated completion-auditor sessions after use, preventing print-mode hangs.
+- Corrected auditor tool-duration milliseconds/seconds conversion.
+- Preserved goal accounting isolation while Plan Mode is active and resumed auto-continuation after `/plan-clear`.
+
 ## [0.18.8] — 2026-06-10
 
 ### Changed

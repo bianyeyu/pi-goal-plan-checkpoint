@@ -30,6 +30,12 @@ export interface GoalUsage {
 	activeSeconds: number;
 }
 
+export interface GoalCheckpoint {
+	summary: string;
+	nextAction: string;
+	updatedAt: string;
+}
+
 export interface GoalRecord {
 	id: string;
 	objective: string;
@@ -41,12 +47,14 @@ export interface GoalRecord {
 	updatedAt: string;
 	activePath?: string;
 	archivedPath?: string;
+	sourcePlanId?: string;
 	stopReason?: StopReason;
 	// Set by the agent's pause_goal tool. Cleared when the goal becomes active again.
 	pauseReason?: string;
 	pauseSuggestedAction?: string;
 	skipAuditor?: boolean;
 	taskList?: GoalTaskList;
+	checkpoint?: GoalCheckpoint;
 	/** Plain-text description of what verification evidence is required before completing this goal. */
 	verificationContract?: string;
 }
@@ -128,6 +136,7 @@ export function cloneGoal(goal: GoalRecord): GoalRecord {
 		taskList: goal.taskList
 			? { ...goal.taskList, tasks: goal.taskList.tasks.map(cloneGoalTask) }
 			: undefined,
+		checkpoint: goal.checkpoint ? { ...goal.checkpoint } : undefined,
 	};
 }
 
@@ -217,6 +226,19 @@ export function normalizeTaskList(value: unknown): GoalTaskList | undefined {
 	};
 }
 
+export function normalizeCheckpoint(value: unknown): GoalCheckpoint | undefined {
+	const raw = asRecord(value);
+	if (!raw) return undefined;
+	const summary = typeof raw.summary === "string" ? raw.summary.trim() : "";
+	const nextAction = typeof raw.nextAction === "string" ? raw.nextAction.trim() : "";
+	if (!summary || !nextAction) return undefined;
+	return {
+		summary,
+		nextAction,
+		updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : nowIso(),
+	};
+}
+
 export function normalizeGoalRecord(value: unknown): GoalRecord | null {
 	const raw = asRecord(value);
 	if (!raw) return null;
@@ -245,11 +267,13 @@ export function normalizeGoalRecord(value: unknown): GoalRecord | null {
 		updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : timestamp,
 		activePath: typeof raw.activePath === "string" ? raw.activePath : undefined,
 		archivedPath: typeof raw.archivedPath === "string" ? raw.archivedPath : undefined,
+		sourcePlanId: typeof raw.sourcePlanId === "string" && raw.sourcePlanId.trim() ? safeIdPart(raw.sourcePlanId) : undefined,
 		stopReason: raw.stopReason === "agent" || raw.stopReason === "user" ? raw.stopReason : undefined,
 		pauseReason: typeof raw.pauseReason === "string" && raw.pauseReason.trim() ? raw.pauseReason : undefined,
 		pauseSuggestedAction: typeof raw.pauseSuggestedAction === "string" && raw.pauseSuggestedAction.trim() ? raw.pauseSuggestedAction : undefined,
 		skipAuditor: raw.skipAuditor === true ? true : undefined,
 		taskList: normalizeTaskList(raw.taskList),
+		checkpoint: normalizeCheckpoint(raw.checkpoint),
 		verificationContract: typeof raw.verificationContract === "string" ? raw.verificationContract : undefined,
 	};
 }

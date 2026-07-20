@@ -4,17 +4,22 @@ import test from "node:test";
 import {
 	ABORT_GOAL_TOOL_NAME,
 	ACTIVE_GOAL_TOOL_NAMES,
+	CHECKPOINT_GOAL_TOOL_NAME,
 	CREATE_GOAL_TOOL_NAME,
+	EXECUTE_PLAN_TOOL_NAME,
 	GOAL_WORK_TOOL_NAMES,
 	GOAL_PROGRESS_TOOL_NAMES,
 	NO_FOCUSED_GOAL_TOOL_NAMES,
 	PAUSED_GOAL_TOOL_NAMES,
+	PLAN_TOOL_NAMES,
 	POST_STOP_ALLOWED_TOOLS,
 	PROPOSE_DRAFT_TOOL_NAME,
 	PROPOSE_TWEAK_TOOL_NAME,
 	QUESTIONNAIRE_TOOL_NAME,
 	QUESTION_TOOL_NAME,
+	SAVE_PLAN_TOOL_NAME,
 	SISYPHUS_STEP_TOOL_NAME,
+	START_PLAN_TOOL_NAME,
 	isQuestionLikeToolName,
 	lifecycleToolNamesForGoalStatus,
 } from "../extensions/goal-tool-names.ts";
@@ -27,7 +32,9 @@ test("goal tool names are centralized and preserve published agent-facing names"
 	assert.equal(SISYPHUS_STEP_TOOL_NAME, "step_complete");
 	assert.equal(CREATE_GOAL_TOOL_NAME, "create_goal");
 	assert.equal(ABORT_GOAL_TOOL_NAME, "abort_goal");
-	assert.deepEqual(ACTIVE_GOAL_TOOL_NAMES, ["get_goal", "complete_goal", "pause_goal", "abort_goal", "propose_goal_tweak", "propose_task_list", "complete_task", "skip_task"]);
+	assert.equal(CHECKPOINT_GOAL_TOOL_NAME, "checkpoint_goal");
+	assert.deepEqual(PLAN_TOOL_NAMES, [START_PLAN_TOOL_NAME, SAVE_PLAN_TOOL_NAME, EXECUTE_PLAN_TOOL_NAME]);
+	assert.deepEqual(ACTIVE_GOAL_TOOL_NAMES, ["get_goal", "complete_goal", "pause_goal", "abort_goal", "propose_goal_tweak", "propose_task_list", "complete_task", "skip_task", "checkpoint_goal"]);
 	assert.deepEqual(PAUSED_GOAL_TOOL_NAMES, ["get_goal", "complete_goal", "abort_goal", "propose_goal_tweak", "propose_task_list"]);
 	assert.deepEqual(NO_FOCUSED_GOAL_TOOL_NAMES, ["get_goal"]);
 	assert.deepEqual(POST_STOP_ALLOWED_TOOLS, ["get_goal"]);
@@ -38,7 +45,7 @@ test("lifecycle tool visibility keeps no-focus read-only and focused mutations s
 	assert.deepEqual(lifecycleToolNamesForGoalStatus("active", "drafting"), ["get_goal"]);
 	assert.deepEqual(lifecycleToolNamesForGoalStatus("paused", "tweakDrafting"), ["get_goal"]);
 	assert.deepEqual(lifecycleToolNamesForGoalStatus("complete"), ["get_goal"]);
-	assert.deepEqual(lifecycleToolNamesForGoalStatus("active"), ["get_goal", "complete_goal", "pause_goal", "abort_goal", "propose_goal_tweak", "propose_task_list", "complete_task", "skip_task"]);
+	assert.deepEqual(lifecycleToolNamesForGoalStatus("active"), ["get_goal", "complete_goal", "pause_goal", "abort_goal", "propose_goal_tweak", "propose_task_list", "complete_task", "skip_task", "checkpoint_goal"]);
 	assert.deepEqual(lifecycleToolNamesForGoalStatus("paused"), ["get_goal", "complete_goal", "abort_goal", "propose_goal_tweak", "propose_task_list"]);
 });
 
@@ -46,7 +53,7 @@ test("progress tool set excludes read-only and drafting dialogue tools", () => {
 	for (const toolName of ["get_goal", QUESTION_TOOL_NAME, QUESTIONNAIRE_TOOL_NAME, PROPOSE_DRAFT_TOOL_NAME, PROPOSE_TWEAK_TOOL_NAME, CREATE_GOAL_TOOL_NAME]) {
 		assert.equal(GOAL_PROGRESS_TOOL_NAMES.includes(toolName as typeof GOAL_PROGRESS_TOOL_NAMES[number]), false, toolName);
 	}
-	for (const toolName of ["bash", "read", "write", "complete_goal", "pause_goal", ABORT_GOAL_TOOL_NAME, "complete_task", "skip_task"]) {
+	for (const toolName of ["bash", "read", "write", "complete_goal", "pause_goal", ABORT_GOAL_TOOL_NAME, "complete_task", "skip_task", CHECKPOINT_GOAL_TOOL_NAME]) {
 		assert.equal(GOAL_PROGRESS_TOOL_NAMES.includes(toolName as typeof GOAL_PROGRESS_TOOL_NAMES[number]), true, toolName);
 	}
 });
@@ -91,7 +98,7 @@ test("lifecycleToolNamesForGoalStatus covers all status x phase combinations", (
 			if (phase === "drafting" || phase === "tweakDrafting") {
 				assert.deepEqual(tools, ["get_goal"], `drafting phase should only expose get_goal for status=${status}`);
 			} else if (status === "active") {
-				assert.deepEqual(tools, ["get_goal", "complete_goal", "pause_goal", "abort_goal", "propose_goal_tweak", "propose_task_list", "complete_task", "skip_task"]);
+				assert.deepEqual(tools, ["get_goal", "complete_goal", "pause_goal", "abort_goal", "propose_goal_tweak", "propose_task_list", "complete_task", "skip_task", "checkpoint_goal"]);
 			} else if (status === "paused") {
 				assert.deepEqual(tools, ["get_goal", "complete_goal", "abort_goal", "propose_goal_tweak", "propose_task_list"]);
 				// pause_goal should NOT be available for paused goals
@@ -105,7 +112,7 @@ test("lifecycleToolNamesForGoalStatus covers all status x phase combinations", (
 });
 
 test("ACTIVE_GOAL_TOOL_NAMES contains every registered lifecycle tool", () => {
-	const expectedLifecycle = ["get_goal", "complete_goal", "pause_goal", "abort_goal", "propose_goal_tweak", "propose_task_list", "complete_task", "skip_task"];
+	const expectedLifecycle = ["get_goal", "complete_goal", "pause_goal", "abort_goal", "propose_goal_tweak", "propose_task_list", "complete_task", "skip_task", "checkpoint_goal"];
 	for (const name of expectedLifecycle) {
 		assert.ok(ACTIVE_GOAL_TOOL_NAMES.includes(name as typeof ACTIVE_GOAL_TOOL_NAMES[number]),
 			`active goal tool set must include ${name}`);
@@ -137,6 +144,10 @@ test("GOAL_WORK_TOOL_NAMES includes all lifecycle tools plus work tools", () => 
 		"propose_task_list",
 		"complete_task",
 		"skip_task",
+		"checkpoint_goal",
+		"start_plan",
+		"save_plan",
+		"execute_plan",
 		"create_goal",
 		"propose_goal_draft",
 		"goal_question",
@@ -164,7 +175,7 @@ test("GOAL_PROGRESS_TOOL_NAMES excludes drafting and dialogue tools", () => {
 		assert.equal(GOAL_PROGRESS_TOOL_NAMES.includes(name as typeof GOAL_PROGRESS_TOOL_NAMES[number]), false,
 			`progress set must exclude ${name}`);
 	}
-	const included = ["complete_goal", "pause_goal", "abort_goal", "complete_task", "skip_task", "write", "edit", "bash", "read"];
+	const included = ["complete_goal", "pause_goal", "abort_goal", "complete_task", "skip_task", "checkpoint_goal", "write", "edit", "bash", "read"];
 	for (const name of included) {
 		assert.equal(GOAL_PROGRESS_TOOL_NAMES.includes(name as typeof GOAL_PROGRESS_TOOL_NAMES[number]), true,
 			`progress set must include ${name}`);

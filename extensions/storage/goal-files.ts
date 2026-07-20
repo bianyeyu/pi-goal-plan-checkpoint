@@ -147,6 +147,19 @@ export function serializeGoalFile(goal: GoalRecord): string {
 	}
 	const contractLine = goal.verificationContract?.trim() ? `
 - Verification contract: ${goal.verificationContract.trim()}` : "";
+	const checkpointSection = goal.checkpoint ? `
+## Checkpoint
+
+### Current
+
+${goal.checkpoint.summary}
+
+### Next action
+
+${goal.checkpoint.nextAction}
+
+- Updated: ${goal.checkpoint.updatedAt}
+` : "";
 	return `${meta}
 
 # Goal Prompt
@@ -159,7 +172,7 @@ ${goal.objective.trim()}
 - Auto-continue: ${goal.autoContinue ? "on" : "off"}
 - Sisyphus mode: ${goal.sisyphus ? "yes (prompt/criteria style)" : "no"}
 - Time spent: ${formatDuration(goal.usage.activeSeconds)}
-- Tokens used: ${formatTokenValue(goal.usage.tokensUsed)}${contractLine}${taskSection}${pauseBlock}
+- Tokens used: ${formatTokenValue(goal.usage.tokensUsed)}${contractLine}${taskSection}${checkpointSection}${pauseBlock}
 `;
 }
 

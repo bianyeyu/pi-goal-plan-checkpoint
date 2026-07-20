@@ -308,9 +308,11 @@ test("runGoalCompletionAuditor cleans up abort listener on normal completion", a
 	try {
 		const ctrl = new AbortController();
 		let abortCalledOnSession = false;
+		let disposed = false;
 
 		const mockSession = {
 			abort: () => { abortCalledOnSession = true; },
+			dispose: () => { disposed = true; },
 			subscribe: () => () => {},
 			prompt: async () => {
 				// Simulate a normal prompt that completes without abort
@@ -330,6 +332,7 @@ test("runGoalCompletionAuditor cleans up abort listener on normal completion", a
 		assert.equal(result.disapproved, false); // Empty output has no disapproval marker
 		assert.equal(result.error, undefined); // No error
 		assert.equal(abortCalledOnSession, false, "session.abort() should not have been called");
+		assert.equal(disposed, true, "auditor session should be disposed after completion");
 
 		// Also verify the signal listener was cleaned up: triggering the signal after
 		// completion should NOT call session.abort()

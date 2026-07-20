@@ -8,8 +8,14 @@ export const ABORT_GOAL_TOOL_NAME = "abort_goal";
 export const PROPOSE_TASK_LIST_TOOL_NAME = "propose_task_list";
 export const COMPLETE_TASK_TOOL_NAME = "complete_task";
 export const SKIP_TASK_TOOL_NAME = "skip_task";
+export const CHECKPOINT_GOAL_TOOL_NAME = "checkpoint_goal";
+export const START_PLAN_TOOL_NAME = "start_plan";
+export const SAVE_PLAN_TOOL_NAME = "save_plan";
+export const EXECUTE_PLAN_TOOL_NAME = "execute_plan";
 
-export const ACTIVE_GOAL_TOOL_NAMES = ["get_goal", "complete_goal", "pause_goal", ABORT_GOAL_TOOL_NAME, PROPOSE_TWEAK_TOOL_NAME, PROPOSE_TASK_LIST_TOOL_NAME, COMPLETE_TASK_TOOL_NAME, SKIP_TASK_TOOL_NAME] as const;
+export const PLAN_TOOL_NAMES = [START_PLAN_TOOL_NAME, SAVE_PLAN_TOOL_NAME, EXECUTE_PLAN_TOOL_NAME] as const;
+
+export const ACTIVE_GOAL_TOOL_NAMES = ["get_goal", "complete_goal", "pause_goal", ABORT_GOAL_TOOL_NAME, PROPOSE_TWEAK_TOOL_NAME, PROPOSE_TASK_LIST_TOOL_NAME, COMPLETE_TASK_TOOL_NAME, SKIP_TASK_TOOL_NAME, CHECKPOINT_GOAL_TOOL_NAME] as const;
 export const PAUSED_GOAL_TOOL_NAMES = ["get_goal", "complete_goal", ABORT_GOAL_TOOL_NAME, PROPOSE_TWEAK_TOOL_NAME, PROPOSE_TASK_LIST_TOOL_NAME] as const;
 export const NO_FOCUSED_GOAL_TOOL_NAMES = ["get_goal"] as const;
 
@@ -21,6 +27,8 @@ export const GOAL_WORK_TOOL_NAMES = [
 	PROPOSE_TASK_LIST_TOOL_NAME,
 	COMPLETE_TASK_TOOL_NAME,
 	SKIP_TASK_TOOL_NAME,
+	CHECKPOINT_GOAL_TOOL_NAME,
+	...PLAN_TOOL_NAMES,
 	CREATE_GOAL_TOOL_NAME,
 	PROPOSE_DRAFT_TOOL_NAME,
 	QUESTION_TOOL_NAME,
@@ -41,6 +49,7 @@ export const GOAL_PROGRESS_TOOL_NAMES = [
 	ABORT_GOAL_TOOL_NAME,
 	COMPLETE_TASK_TOOL_NAME,
 	SKIP_TASK_TOOL_NAME,
+	CHECKPOINT_GOAL_TOOL_NAME,
 	"write",
 	"edit",
 	"bash",

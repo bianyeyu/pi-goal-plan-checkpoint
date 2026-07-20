@@ -204,6 +204,29 @@ test("parseGoalFile round-trips taskList through JSON header", () => {
 	}
 });
 
+test("goal file round-trips and renders the latest checkpoint", () => {
+	const goal = createGoal({ objective: "Long goal", autoContinue: true, sisyphus: false });
+	goal.checkpoint = {
+		summary: "Completed repository survey",
+		nextAction: "Implement direct creation",
+		updatedAt: "2026-07-20T12:00:00.000Z",
+	};
+	const serialized = serializeGoalFile(goal);
+	assert.match(serialized, /## Checkpoint/);
+	assert.match(serialized, /### Current\n\nCompleted repository survey/);
+	assert.match(serialized, /### Next action\n\nImplement direct creation/);
+
+	const tmpDir = mkdtempSync(path.join(tmpdir(), "goal-checkpoint-test-"));
+	try {
+		const filePath = path.join(tmpDir, "goal.md");
+		writeFileSync(filePath, serialized, "utf8");
+		const parsed = parseGoalFile(filePath);
+		assert.deepEqual(parsed?.checkpoint, goal.checkpoint);
+	} finally {
+		rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
 test("parseGoalFile parses goal without taskList unchanged", () => {
 	const goal = createGoal({ objective: "Simple task", autoContinue: true, sisyphus: false });
 	const serialized = serializeGoalFile(goal);

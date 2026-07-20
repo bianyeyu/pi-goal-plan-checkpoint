@@ -157,6 +157,32 @@ test("cloneGoal deep-clones tasks array", () => {
 	assert.equal(goal.taskList.blockCompletion, false);
 });
 
+test("checkpoint normalization and cloning preserve a detached durable state", () => {
+	const normalized = normalizeGoalRecord({
+		id: "goal-checkpoint",
+		objective: "Long task",
+		status: "active",
+		autoContinue: true,
+		usage: { tokensUsed: 0, activeSeconds: 0 },
+		sisyphus: false,
+		checkpoint: {
+			summary: "  Parser complete and verified  ",
+			nextAction: "  Wire the parser into login  ",
+			updatedAt: "2026-07-20T12:00:00.000Z",
+		},
+	});
+	assert.ok(normalized?.checkpoint);
+	assert.equal(normalized.checkpoint.summary, "Parser complete and verified");
+	assert.equal(normalized.checkpoint.nextAction, "Wire the parser into login");
+
+	const cloned = cloneGoal(normalized);
+	cloned.checkpoint!.summary = "changed";
+	assert.equal(normalized.checkpoint.summary, "Parser complete and verified");
+
+	const malformed = normalizeGoalRecord({ ...normalized, checkpoint: { summary: "only one field" } });
+	assert.equal(malformed?.checkpoint, undefined);
+});
+
 test("goal focus entries persist only session focus metadata", () => {
 	assert.deepEqual(goalFocusDetails("goal/123", "created"), {
 		version: 1,

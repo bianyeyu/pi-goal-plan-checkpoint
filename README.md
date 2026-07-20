@@ -7,11 +7,13 @@ The extension is designed around one rule: **the user owns intent; the agent exe
 ## Features
 
 - **Two goal styles** — Regular goals for open-ended research and implementation. Sisyphus goals for patient ordered execution, one step at a time.
-- **Simple goal creation** — Use `/goals` to discuss and confirm a draft. Use `/goals-set` to skip discussion and start immediately.
+- **Natural-language goal creation** — Explicit requests such as “create a goal to finish X” let the agent call `create_goal` immediately, without a redundant confirmation dialog. `/goals` remains available as an opt-in legacy drafting flow.
 - **Full lifecycle** — Pause blocked goals, resume when unblocked, abort obsolete work, complete when done. Auto-continue keeps the agent working across turns until completion, interruption, or the empty-turn guard.
 - **Multiple open goals** — Keep several goals in `.pi/goals/`. Each session focuses one at a time; switch with `/goal-focus`.
 - **Above-editor status widget** — See the current goal, status, file path, and progress at a glance while the agent works.
 - **Structured task lists with subtasks** — Break goals into trackable tasks. Agents can mark individual tasks or subtasks complete without stopping the turn. Subtask IDs are validated for uniqueness and depth.
+- **Prompt-guided Plan Mode** — Natural language or `/plan <topic>` starts read-only investigation by instruction, saves a durable Markdown plan, and waits for explicit approval before converting it into a goal. It intentionally adds no tool sandbox or Bash allowlist.
+- **Durable checkpoints** — `checkpoint_goal` keeps the latest current-state and next-action checkpoint inside the active goal Markdown file so long work survives context churn without growing an unbounded log.
 - **Verification contracts** — Attach plain-text requirements to a goal or task (e.g. "Run npm test, zero failures"). The agent must provide matching evidence before `complete_goal` or `complete_task` will succeed.
 - **Independent completion auditor** — When a goal is marked complete, a separate pi agent inspects the workspace, verifies every success criterion, and approves or rejects before the goal is archived. You can press Escape during an audit to abort it. Configure the auditor model via `/goal-settings`.
 - **Schema-gated tools** — Agents see only the tools relevant to the current lifecycle phase: drafting, active, paused, or tweaking. Lifecycle tools like `pause_goal`, `complete_task`, and `abort_goal` appear and disappear automatically.
@@ -46,18 +48,21 @@ pi -e .
 
 ### Regular goal
 
+Tell the agent directly:
+
 ```text
-/goals add structured logging to the auth module
+Create a goal to add structured logging to the auth module and keep working until the tests pass.
 ```
 
 Flow:
 
-1. The agent clarifies, researches, or grills only when the goal contract needs it.
-2. The agent calls `propose_goal_draft` with a concrete objective once the contract is clear.
-3. pi shows a full plain-text confirmation report.
-4. If confirmed, the full finalized goal is printed into the conversation and written to `.pi/goals/`.
-5. The new goal becomes this session's focus. Existing open goals remain in `.pi/goals/` and can be selected later with `/goal-focus`.
-6. The agent works only on the focused goal until it calls `complete_goal`, pauses, aborts, produces an empty/non-progress turn, or the user interrupts.
+1. If the request is explicit, the agent calls `create_goal` directly; no confirmation dialog is shown.
+2. The finalized goal and optional task list are written to `.pi/goals/`.
+3. The new goal becomes this session's focus. Existing open goals remain available through `/goal-focus`.
+4. The agent works until completion, pause, abort, interruption, or the empty-turn guard.
+5. For long work, `checkpoint_goal` updates the bounded durable checkpoint in the same Markdown file.
+
+For an opt-in discussion-and-confirmation flow, `/goals <topic>` and `/sisyphus <topic>` remain available.
 
 ### Sisyphus goal
 
@@ -124,8 +129,12 @@ The extension exposes tools only when they make sense for the current lifecycle 
 | `complete_task` | active or paused goal | Mark a task complete with optional `verificationSummary`. If the task has a `verificationContract`, the summary is required (does not stop turn) |
 | `skip_task` | active or paused goal | Mark a task skipped with a required reason (does not stop turn) |
 | `propose_goal_tweak` | tweak drafting only | Submit a revision to the focused goal (shows Confirm / Continue Chatting dialog) |
+| `checkpoint_goal` | focused active goal | Replace the bounded durable current-state/next-action checkpoint |
+| `start_plan` | always | Start prompt-guided read-only investigation and create `.pi/plans/` state |
+| `save_plan` | always | Save the complete Markdown plan and wait for user approval |
+| `execute_plan` | always | After explicit approval, archive the plan and convert it into a goal with tasks |
 | `step_complete` | hidden / legacy | Compatibility no-op; Sisyphus no longer requires a step counter |
-| `create_goal` | hidden | Direct calls are rejected; normal creation goes through `propose_goal_draft` |
+| `create_goal` | always | Immediately create and focus a goal after an explicit natural-language user request; optional initial tasks; no confirmation dialog |
 
 ## Drafting behavior
 
@@ -179,7 +188,7 @@ The shipped gates are intentionally small and mechanical.
 | Direct set intent | `/goals-set` and `/sisyphus-set` are explicit user shortcuts that bypass draft confirmation |
 | Completion auditor gate | Archiving completion unless an independent pi auditor agent returns `<approved/>` |
 | Abort gate | Aborting missing, stale, completed, or reasonless goals |
-| Direct-create rejection | Hidden `create_goal` calls creating goals without the confirmation flow |
+| Explicit-intent direct creation | `create_goal` creates immediately only when the agent is responding to an explicit natural-language request; ambiguous intent must be clarified first |
 | Post-stop block | Continuing to call tools after `pause_goal`, `abort_goal`, `complete_goal`, or `propose_goal_tweak` stops the turn |
 | Empty-turn guard | Pure chat loops that would keep auto-continuing without meaningful goal work |
 | Abort pause | Active goals staying active after user abort / Ctrl-C |
@@ -191,6 +200,8 @@ The shipped gates are intentionally small and mechanical.
 ```text
 .pi/goals/active_goal_<timestamp>_<id>.md
 .pi/goals/archived/goal_<timestamp>_<id>.md
+.pi/plans/active_plan_<timestamp>_<id>.md
+.pi/plans/archived/plan_<timestamp>_<id>.md
 ```
 
 Multiple `active_goal_*.md` files may exist simultaneously. This is the project-level open goal pool. The selected/focused goal is intentionally not stored in these files; focus lives in session custom state.

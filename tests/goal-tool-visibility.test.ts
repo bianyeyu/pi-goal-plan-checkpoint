@@ -77,7 +77,7 @@ function testFixture() {
 
 const ACTIVE_LIFECYCLE_TOOLS = [
 	"get_goal", "complete_goal", "pause_goal", "abort_goal",
-	"propose_goal_tweak", "propose_task_list", "complete_task", "skip_task",
+	"propose_goal_tweak", "propose_task_list", "complete_task", "skip_task", "checkpoint_goal",
 ];
 
 const PAUSED_LIFECYCLE_TOOLS = [
@@ -154,9 +154,9 @@ describe("Tool visibility integration", () => {
 					`active goal should have work tool "${tool}" after before_agent_start`);
 			}
 
-			// create_goal should NOT be available
-			assert.equal(activeToolNames.includes("create_goal"), false,
-				"create_goal must not be in active tool set");
+			// Explicit natural-language creation remains available without redundant confirmation.
+			assert.equal(activeToolNames.includes("create_goal"), true,
+				"create_goal must remain in the active tool set");
 
 			// propose_goal_draft should be available
 			assert.ok(activeToolNames.includes("propose_goal_draft"),
@@ -255,7 +255,6 @@ describe("Tool visibility integration", () => {
 				sisyphus: false,
 			}, Date.UTC(2026, 5, 26, 10, 0, 0));
 			completedGoal.status = "complete" as const;
-			completedGoal.completedAt = new Date().toISOString();
 
 			const written = writeActiveGoalFile({ cwd: f.cwd } as any, completedGoal);
 			const focusEntry = goalFocusDetails(completedGoal.id, "created");
@@ -536,9 +535,9 @@ describe("Tool visibility integration", () => {
 			assert.ok(activeToolNames.includes("propose_goal_draft"),
 				"propose_goal_draft must be in active tool set");
 
-			// create_goal should NOT be available
-			assert.equal(activeToolNames.includes("create_goal"), false,
-				"create_goal must not be in active tool set");
+			// Explicit natural-language creation remains available without redundant confirmation.
+			assert.equal(activeToolNames.includes("create_goal"), true,
+				"create_goal must remain in the active tool set");
 
 			// goal_question and goal_questionnaire should be available for active goals
 			assert.ok(activeToolNames.includes("goal_question"),

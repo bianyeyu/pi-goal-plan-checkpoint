@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { createGoal, type GoalTaskList } from "../extensions/goal-record.ts";
 import {
+	checkpointBlock,
 	continuationPrompt,
 	goalPrompt,
 	goalTweakDraftingPrompt,
@@ -22,6 +23,20 @@ function goal(overrides = {}) {
 		...overrides,
 	};
 }
+
+test("checkpointBlock is injected into active and continuation prompts", () => {
+	const withCheckpoint = goal({
+		checkpoint: {
+			summary: "Survey complete",
+			nextAction: "Implement storage",
+			updatedAt: "2026-07-20T12:00:00.000Z",
+		},
+	});
+	assert.match(checkpointBlock(withCheckpoint), /DURABLE CHECKPOINT/);
+	assert.match(goalPrompt(withCheckpoint), /Current: Survey complete/);
+	assert.match(continuationPrompt(withCheckpoint), /Next action: Implement storage/);
+	assert.equal(checkpointBlock(goal()), "");
+});
 
 test("goalPrompt wraps objective as untrusted data and includes Sisyphus discipline", () => {
 	const prompt = goalPrompt(goal());

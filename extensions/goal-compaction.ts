@@ -22,6 +22,11 @@ export function buildGoalCompactSummary(goal: GoalRecord, events: GoalLedgerEven
   if (goal.usage.activeSeconds > 0) {
     lines.push(`  Time: ${formatDuration(goal.usage.activeSeconds)}`);
   }
+  if (goal.checkpoint) {
+    lines.push(`  Checkpoint: ${truncateText(goal.checkpoint.summary, 180)}`);
+    lines.push(`  Next action: ${truncateText(goal.checkpoint.nextAction, 180)}`);
+    lines.push(`  Checkpoint updated: ${goal.checkpoint.updatedAt}`);
+  }
 
   const recent = latestEventsForGoal(events, goal.id, 5);
   if (recent.length > 0) {

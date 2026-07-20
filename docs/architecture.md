@@ -123,7 +123,9 @@ The legacy `step_complete` tool remains registered as a hidden compatibility no-
 
 Drafting is now a lightweight user-intent confirmation conversation. For `/goals` and `/sisyphus`, the runtime stores only a thin session-local `confirmationIntent` with the requested focus, original topic, and start time. The agent may ask a focused question when the topic is vague, perform targeted read-only research when it improves the goal contract, grill assumptions or ordered steps, or proceed directly to `propose_goal_draft` when the request is already concrete.
 
-`propose_goal_draft` enforces:
+Natural-language direct creation is separate from this legacy drafting path. When the user explicitly asks to create or start a goal, the agent calls `create_goal`, which immediately creates and focuses the goal without a confirmation dialog and may include the initial task tree.
+
+`propose_goal_draft` remains the opt-in `/goals` and `/sisyphus` path and enforces:
 
 - a confirmation intent must be active;
 - objective must be non-empty;
@@ -157,22 +159,30 @@ Tool visibility is recomputed whenever state changes. Built-in work tools remain
 - Paused goals expose `get_goal`, `update_goal`, and `abort_goal`, so the agent can complete or abandon a paused goal without resuming substantive work.
 - Unfocused sessions with open goals expose no lifecycle mutation tools; prompts and status guide the user to `/goal-focus`.
 - `step_complete` is hidden legacy compatibility.
-- `create_goal` remains hidden and direct calls are rejected; normal creation goes through `propose_goal_draft`.
+- `create_goal` remains active so explicit natural-language goal requests can commit immediately without redundant confirmation.
+- `start_plan`, `save_plan`, and `execute_plan` remain active as the prompt-guided Plan Mode lifecycle.
+- `checkpoint_goal` is available on focused active goals.
 
 The `tool_call` interceptor blocks:
 
 - non-`get_goal` tools after a stop tool has fired in the same turn.
 
+## Plan mode
+
+Plan Mode is an instruction-guided investigation state, not a permission sandbox. `start_plan` writes an active record under `.pi/plans/` and injects a prompt that tells the agent to investigate with read/search/diagnostic tools without modifying project files. `save_plan` writes the complete plan and changes the state to `awaiting_approval`. Only after explicit user approval does `execute_plan` archive the plan and create a focused goal with structured tasks.
+
+The extension does not disable tools, add a Bash allowlist, or return a custom compaction result.
+
 ## Disk format
 
-Active and archived goal files live under `.pi/goals/`. Multiple active files may exist simultaneously.
+Active and archived goal files live under `.pi/goals/`. Multiple active files may exist simultaneously. One project plan may be active under `.pi/plans/`.
 
 ```text
 .pi/goals/active_goal_<timestamp>_<id>.md
 .pi/goals/archived/goal_<timestamp>_<id>.md
 ```
 
-Each file has extension-owned metadata and a user-editable `# Goal Prompt` section. Before focused commands, tools, and lifecycle hooks act, the runtime re-reads the focused active file and reconciles lifecycle state from disk. External pause/archive/delete/status changes therefore win over stale memory and deleted active files are not resurrected. Prompt-body edits are still picked up from `# Goal Prompt`; session focus is never written to these files.
+Each goal file has extension-owned metadata, a user-editable `# Goal Prompt` section, optional tasks, and an optional bounded `## Checkpoint` containing only the latest current state and next action. Before focused commands, tools, and lifecycle hooks act, the runtime re-reads the focused active file and reconciles lifecycle state from disk. External pause/archive/delete/status changes therefore win over stale memory and deleted active files are not resurrected. Prompt-body edits are still picked up from `# Goal Prompt`; session focus is never written to these files.
 
 Path safety checks reject absolute paths, traversal, NUL bytes, symlinks, and paths outside the goal directories.
 
