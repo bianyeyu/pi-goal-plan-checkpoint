@@ -8,7 +8,7 @@ with the `0.x` prefix indicating pre-1.0 development.
 
 ---
 
-## [0.19.0-daji.1] — 2026-07-20
+## [0.19.0-plan.1] — 2026-07-20
 
 ### Added
 
