@@ -1,7 +1,7 @@
 {
   "name": "pi-goal-x",
   "version": "0.19.0-plan.1",
-  "description": "Goal mode extension for pi: persistent long-running objectives, /goal-set drafting, Sisyphus prompt style, autoContinue, and an above-editor status overlay. Fork of @capyup/pi-goal.",
+  "description": "Persistent Goal and Plan workflow for pi with natural-language creation, structured tasks, durable checkpoints, auto-continuation, and completion audits.",
   "license": "MIT",
   "author": "pi-goal-x contributors",
   "type": "module",
@@ -17,11 +17,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/tmonk/pi-goal-x.git"
+    "url": "git+https://github.com/bianyeyu/pi-goal-plan-checkpoint.git"
   },
-  "homepage": "https://github.com/tmonk/pi-goal-x#readme",
+  "homepage": "https://github.com/bianyeyu/pi-goal-plan-checkpoint#readme",
   "bugs": {
-    "url": "https://github.com/tmonk/pi-goal-x/issues"
+    "url": "https://github.com/bianyeyu/pi-goal-plan-checkpoint/issues"
   },
   "files": [
     "extensions",

@@ -1,8 +1,8 @@
-# pi-goal-x
+# pi-goal-plan-checkpoint
 
-`pi-goal-x` is a long-running goal extension for [pi](https://github.com/earendil-works/pi-coding-agent). It gives the agent a durable objective, a visible lifecycle, and schema-gated tools for drafting, executing, pausing, resuming, and completing work.
+`pi-goal-plan-checkpoint` is a persistent Goal and Plan workflow for [pi](https://github.com/earendil-works/pi-coding-agent). It combines natural-language goal creation, structured tasks, prompt-guided planning, bounded durable checkpoints, auto-continuation, and independent completion audits.
 
-The extension is designed around one rule: **the user owns intent; the agent executes only after the goal is explicit and confirmed**.
+The extension is designed around one rule: **the user owns intent**. An explicit natural-language Goal request starts immediately without redundant confirmation; Plan Mode investigates read-only by instruction and waits for approval before implementation.
 
 ## Features
 
@@ -22,14 +22,14 @@ The extension is designed around one rule: **the user owns intent; the agent exe
 - **Disk-backed state** — Active and archived goals persist in `.pi/goals/`. Goal state survives session compaction, workspace switches, and context churn.
 - **Configurable settings** — Tune the auditor model, disable the task system or contracts, and set subtask depth through `/goal-settings` or `.pi/pi-goal-x-settings.json`.
 
-> **Fork of [@capyup/pi-goal](https://github.com/capyup/pi-goal)** — pi-goal-x preserves all upstream features and adds: verification contracts (per-goal and per-task), unified goal+task acceptance in a single confirmation dialog, recursive task lists with subtasks, an immutable objective enforced by tools, deferred archival with cleaner lifecycle hooks, an improved completion auditor with configurable model and progress widget, drafting UX refinements, and lifecycle reliability fixes.
+> **Fork of [tmonk/pi-goal-x](https://github.com/tmonk/pi-goal-x)**, itself derived from [capyup/pi-goal](https://github.com/capyup/pi-goal). This fork adds immediate natural-language Goal creation, prompt-guided Plan Mode, approved Plan → Goal + Tasks conversion, bounded durable checkpoints, crash-consistent conversion recovery, and additional concurrency/lifecycle hardening while preserving the upstream task, contract, auditor, and Sisyphus features.
 
 ## Install
 
-From npm:
+Install this fork from GitHub:
 
 ```bash
-pi install npm:pi-goal-x
+pi install git:github.com/bianyeyu/pi-goal-plan-checkpoint
 ```
 
 From a local checkout:
@@ -37,6 +37,8 @@ From a local checkout:
 ```bash
 pi install .
 ```
+
+The npm package `pi-goal-x` points to upstream and does not include this fork's Plan Mode and checkpoint additions.
 
 Try once without installing:
 
