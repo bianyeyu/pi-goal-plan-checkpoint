@@ -992,8 +992,12 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		return JSON.stringify(comparable);
 	}
 
-	function assertWorkflowCompletionOpen(ctx: ExtensionContext, generation: number, signal: AbortSignal | undefined): void {
-		if (signal?.aborted || workflowSessionClosing || workflowCtx !== ctx || workflowSessionGeneration !== generation) {
+	function assertWorkflowCompletionOpen(_ctx: ExtensionContext, generation: number, signal: AbortSignal | undefined): void {
+		// Pi may provide an equivalent but non-identical ExtensionContext object to
+		// tool execution. Session generation + shutdown abort are the stable
+		// identity boundary; object-reference equality would reject every real
+		// completion even though the same session is still open.
+		if (signal?.aborted || workflowSessionClosing || workflowCtx === null || workflowSessionGeneration !== generation) {
 			const error = new Error("Goal completion aborted because the session is closing.");
 			error.name = "AbortError";
 			throw error;

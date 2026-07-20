@@ -461,6 +461,28 @@ test("registered completion gate is additional to complete_goal and no registrat
 	}
 });
 
+test("completion accepts Pi tool contexts that are equivalent but not reference-identical to session_start", async () => {
+	const h = harness();
+	try {
+		seedGoal(h);
+		await h.start();
+		const distinctToolContext = {
+			...h.ctx,
+			ui: { ...h.ctx.ui },
+			sessionManager: { ...h.ctx.sessionManager },
+		};
+		assert.notEqual(distinctToolContext, h.ctx);
+		const result = await h.tools.get("complete_goal").execute(
+			"distinct-context-call",
+			{ status: "complete", completionSummary: "Done", verificationSummary: "Tests passed" },
+			undefined,
+			undefined,
+			distinctToolContext,
+		);
+		assert.match(result.content[0].text, /Goal complete\./);
+	} finally { h.cleanup(); }
+});
+
 test("delayed gate approval cannot complete a concurrently mutated goal fingerprint", async () => {
 	const h = harness();
 	try {
