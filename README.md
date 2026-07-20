@@ -12,7 +12,7 @@ The extension is designed around one rule: **the user owns intent**. An explicit
 - **Multiple open goals** — Keep several goals in `.pi/goals/`. Each session focuses one at a time; switch with `/goal-focus`.
 - **Above-editor status widget** — See the current goal, status, file path, and progress at a glance while the agent works.
 - **Structured task lists with subtasks** — Break goals into trackable tasks. Agents can mark individual tasks or subtasks complete without stopping the turn. Subtask IDs are validated for uniqueness and depth.
-- **Prompt-guided Plan Mode** — Natural language or `/plan <topic>` starts read-only investigation by instruction, saves a durable Markdown plan, and waits for explicit approval before converting it into a goal. It intentionally adds no tool sandbox or Bash allowlist.
+- **Prompt-guided Plan Mode** — Natural language or `/plan <topic>` (maximum 1,000 characters) starts read-only investigation by instruction, saves a durable Markdown plan (maximum 100,000 characters), and waits for revision-bound explicit approval before converting it into a goal (maximum 2,000-character objective). Approval is one-shot and invalidates when the plan changes. It intentionally adds no tool sandbox or Bash allowlist.
 - **Durable checkpoints** — `checkpoint_goal` keeps the latest current-state and next-action checkpoint inside the active goal Markdown file so long work survives context churn without growing an unbounded log.
 - **Verification contracts** — Attach plain-text requirements to a goal or task (e.g. "Run npm test, zero failures"). The agent must provide matching evidence before `complete_goal` or `complete_task` will succeed.
 - **Independent completion auditor** — When a goal is marked complete, a separate pi agent inspects the workspace, verifies every success criterion, and approves or rejects before the goal is archived. You can press Escape during an audit to abort it. Configure the auditor model via `/goal-settings`.
@@ -97,6 +97,10 @@ If the objective is already final and should start immediately, use:
 /goal-settings          Configure pi-goal settings, including auditor model settings
 /goal-abort             Abort/archive the focused goal or cancel drafting
 /goal-clear             Archive the focused goal or cancel drafting
+/plan <topic>           Start prompt-guided Plan Mode
+/plan-status            Show the active plan revision
+/plan-approve           Explicitly approve that exact revision once
+/plan-clear             Archive and clear Plan Mode
 ```
 
 Pressing `Esc` or aborting an active run pauses the goal so it does not remain falsely active.
@@ -134,7 +138,7 @@ The extension exposes tools only when they make sense for the current lifecycle 
 | `checkpoint_goal` | focused active goal | Replace the bounded durable current-state/next-action checkpoint |
 | `start_plan` | always | Start prompt-guided read-only investigation and create `.pi/plans/` state |
 | `save_plan` | always | Save the complete Markdown plan and wait for user approval |
-| `execute_plan` | always | After explicit approval, archive the plan and convert it into a goal with tasks |
+| `execute_plan` | always | After current-turn clear English/Chinese interactive or RPC approval, `/plan-approve`, or UI approval of the exact revision/hash, atomically consume approval, archive the plan, and convert it into a goal with a maximum 2,000-character objective and at most 50 initial tasks |
 | `step_complete` | hidden / legacy | Compatibility no-op; Sisyphus no longer requires a step counter |
 | `create_goal` | always | Immediately create and focus a goal after an explicit natural-language user request; optional initial tasks; no confirmation dialog |
 
@@ -214,7 +218,7 @@ Each file contains:
 2. a user-editable `# Goal Prompt` section;
 3. progress/status information.
 
-Before commands, tools, and lifecycle hooks act on a focused goal, the runtime reconciles the focused record against the active goal file on disk. External archive/delete/status changes therefore win over stale in-memory state and cannot resurrect deleted active files. Prompt-body edits are still picked up from the `# Goal Prompt` section; focus is never stored in goal markdown.
+Before commands, tools, and lifecycle hooks act on a focused goal, the runtime reconciles the focused record against the active goal file on disk. External archive/delete/status changes therefore win over stale in-memory state and cannot resurrect deleted active files. Prompt-body edits are still picked up from the `# Goal Prompt` section; focus is never stored in goal markdown. Every existing-goal mutation (including checkpoints, task changes, lifecycle state, tweaks, accounting, completion state, and archival) uses one per-goal mutation lock plus revision/content-hash CAS, preserving unrelated newer fields or rejecting a stale snapshot. Plan saves and conversion use the equivalent project plan lock and CAS; legacy v1 plan files are upgraded in memory with a derived revision/hash.
 
 Goal paths are constrained to `.pi/goals/` and `.pi/goals/archived/`; absolute paths, traversal, NUL bytes, symlinks, and unsafe metadata paths are rejected.
 

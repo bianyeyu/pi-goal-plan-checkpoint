@@ -131,6 +131,9 @@ test("Plan Mode stays prompt-guided, saves Markdown, and converts approved plan 
 		assert.equal(planFiles.length, 1);
 		assert.match(readFileSync(path.join(h.cwd, ".pi/plans", planFiles[0]!), "utf8"), /awaiting_approval/);
 
+		const input = h.handlers.get("input")?.[0];
+		assert.ok(input);
+		await input({ source: "interactive", text: "Approved" }, h.ctx);
 		const converted = await execute(executePlan, {
 			objective: "Implement the approved auth plan",
 			tasks: [

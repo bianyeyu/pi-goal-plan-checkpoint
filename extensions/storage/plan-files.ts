@@ -123,10 +123,14 @@ export function writeActivePlanFile(ctx: PlanFileContext, current: PlanRecord): 
 	return next;
 }
 
-export function archivePlanFile(ctx: PlanFileContext, current: PlanRecord): PlanRecord {
-	const archivedPath = isSafeArchivedPlanPath(ctx, current.archivedPath)
+export function archivedPlanPathFor(ctx: PlanFileContext, current: PlanRecord): string {
+	return isSafeArchivedPlanPath(ctx, current.archivedPath)
 		? current.archivedPath
 		: `${ARCHIVED_PLANS_DIR}/plan_${timestampForFile()}_${safeIdPart(current.id)}.md`;
+}
+
+export function archivePlanFile(ctx: PlanFileContext, current: PlanRecord): PlanRecord {
+	const archivedPath = archivedPlanPathFor(ctx, current);
 	const next = { ...current, activePath: undefined, archivedPath, updatedAt: nowIso() };
 	atomicWrite(ctx, ARCHIVED_PLANS_DIR, archivedPath, serializePlanFile(next));
 	if (isSafeActivePlanPath(ctx, current.activePath)) {

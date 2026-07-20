@@ -20,15 +20,17 @@ Ambiguous requests are clarified in normal conversation. Existing `/goals` and `
 
 ### Plan mode
 
-When the user asks to investigate and plan before changing anything, the assistant calls `start_plan`.
+When the user asks to investigate and plan before changing anything, the assistant calls `start_plan`. Plan topics are limited to 1,000 characters, and the final converted goal objective (derived or explicit) is limited to 2,000 characters.
 
 Plan mode is a prompt-level contract, not a permission sandbox:
 
 - investigate with read/search/diagnostic tools;
 - do not modify project files or implement;
-- save the resulting plan with `save_plan`;
-- wait for explicit user approval;
-- after approval, call `execute_plan` to create a goal and task list.
+- save the resulting plan with `save_plan` (maximum 100,000 characters);
+- wait for explicit user approval bound to the saved plan id, revision, and content hash;
+- accept a bounded clear English or Chinese approval phrase from interactive/RPC input in the current user turn without a duplicate prompt, or an explicit `/plan-approve`/UI confirmation; extension-originated input never approves;
+- consume approval once during the locked conversion; headless execution fails closed without explicit approval;
+- after approval, call `execute_plan` to create a goal and task list (maximum 50 initial tasks).
 
 The extension does not disable tools or add a Bash allowlist.
 
@@ -40,7 +42,7 @@ During long goal execution, the assistant calls `checkpoint_goal` at meaningful 
 - next action;
 - update time.
 
-This is deliberately bounded. Older conversational detail remains recoverable through pi-safe-compaction recall history.
+This is deliberately bounded. Every mutation of an existing active goal—including checkpoints, tasks, pause/resume, tweaks, accounting, completion state, and archival—uses the same per-goal lock and optimistic revision/content-hash CAS so concurrent sessions reject stale writes and preserve unrelated newer fields. Older conversational detail remains recoverable through pi-safe-compaction recall history.
 
 ## Non-goals
 

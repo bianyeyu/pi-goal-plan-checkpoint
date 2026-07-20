@@ -86,15 +86,18 @@ import {
 } from "./goal-ledger.ts";
 import { buildCompactionSummary } from "./goal-compaction.ts";
 import {
+	archiveActiveGoalFileCas,
 	archiveGoalFile,
 	atomicWriteGoalFile,
 	ensureDirectory,
 	GOALS_DIR,
 	mergeGoalPromptFromDisk,
 	readActiveGoalPool,
+	readCompletedActiveGoalFiles,
 	safeUnlinkGoalFile,
 	sanitizeGoalPaths,
 	serializeGoalFile,
+	mutateActiveGoalFileCas,
 	writeActiveGoalFile,
 } from "./storage/goal-files.ts";
 import {
@@ -116,9 +119,16 @@ import {
 	untrustedObjectiveBlock,
 } from "./prompts/goal-prompts.ts";
 import { planModePrompt, planStatusText } from "./prompts/plan-prompts.ts";
-import { createPlan, type PlanRecord } from "./plan-record.ts";
+import {
+	createPlan,
+	MAX_PLAN_LENGTH,
+	revisePlan,
+	samePlanRevision,
+	type PlanRecord,
+} from "./plan-record.ts";
 import {
 	archivePlanFile,
+	archivedPlanPathFor,
 	readLatestActivePlan,
 	withPlanLock,
 	writeActivePlanFile,
@@ -161,6 +171,38 @@ const GOAL_AUDIT_ENTRY = "pi-goal-audit-event";
 const COMPLETE_STATUS = "complete";
 const CONTINUATION_IDLE_RETRY_MS = 50;
 const STATUS_REFRESH_MS = 1000;
+const MAX_INITIAL_TASKS = 50;
+const MAX_PLAN_TOPIC_LENGTH = 1_000;
+const MAX_PLAN_OBJECTIVE_LENGTH = 2_000;
+
+function isClearPlanApproval(text: string): boolean {
+	const trimmed = text.trim();
+	if (!trimmed || trimmed.length > 120) return false;
+	const english = trimmed.toLowerCase().replace(/[.!]+$/g, "").trim();
+	if (/^(?:approve|approved|i approve(?: this| the)? plan|this plan is approved|looks good(?: to me)?(?:,? (?:proceed|go ahead|execute|implement|ship it))?|yes(?:,? (?:please )?(?:proceed|go ahead|execute|implement|do it|ship it))?|(?:please )?(?:proceed|go ahead)(?: with the plan)?|execute (?:it|the plan)|implement (?:it|the plan)|ship it|you can proceed|let's proceed)$/.test(english)) return true;
+	const chinese = trimmed.replace(/[\s，。！？!,.]/g, "");
+	return new Set([
+		"批准计划", "批准这个计划", "我批准这个计划", "同意执行这个计划",
+		"同意开始执行", "可以按计划实施", "按计划执行", "开始执行",
+	]).has(chinese);
+}
+
+function boundedPlanObjective(plan: PlanRecord): string {
+	const prefix = `Execute the approved plan for: ${plan.topic}`;
+	const body = plan.plan?.trim() ?? "";
+	const combined = body ? `${prefix}\n\n${body}` : prefix;
+	if (combined.length <= MAX_PLAN_OBJECTIVE_LENGTH) return combined;
+	return `${combined.slice(0, MAX_PLAN_OBJECTIVE_LENGTH - 24).trimEnd()}\n\n[See linked plan file]`;
+}
+
+function sourcePlanMatches(goal: GoalRecord, plan: PlanRecord): boolean {
+	if (goal.sourcePlanId !== plan.id) return false;
+	const legacyIdOnly = goal.sourcePlanRevision === undefined && goal.sourcePlanContentHash === undefined;
+	return legacyIdOnly || (
+		goal.sourcePlanRevision === plan.revision
+		&& goal.sourcePlanContentHash === plan.contentHash
+	);
+}
 /**
  * Tools that count as "real work" toward the active goal. If a non-tool-use
  * turn ends without any of these having been called, we DO NOT queue the next
@@ -444,6 +486,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		},
 	};
 	let activePlan: PlanRecord | null = null;
+	let planApproval: { planId: string; revision: number; contentHash: string; source: "user-turn" | "command" | "ui" } | null = null;
 	let continuationQueuedFor: string | null = null;
 	let continuationScheduledFor: string | null = null;
 	let continuationTimer: ReturnType<typeof setTimeout> | null = null;
@@ -815,14 +858,55 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		return state.goal.objective !== previousObjective;
 	}
 
+	function commitExistingGoalMutation(ctx: ExtensionContext, proposed: GoalRecord, authoritativeObjective = false): GoalRecord {
+		if (!proposed.activePath) throw new Error("Existing goal mutation requires an active goal path.");
+		return mutateActiveGoalFileCas(ctx, proposed, (latest) => ({
+			...proposed,
+			activePath: latest.activePath,
+			objective: authoritativeObjective ? proposed.objective : latest.objective,
+			updatedAt: nowIso(),
+		}));
+	}
+
+	function completionRelevantState(goal: GoalRecord): string {
+		const comparable = cloneGoal(goal) as unknown as Record<string, unknown>;
+		delete comparable.usage;
+		delete comparable.updatedAt;
+		delete comparable.revision;
+		delete comparable.contentHash;
+		return JSON.stringify(comparable);
+	}
+
+	function markGoalCompleteAfterAccounting(ctx: ExtensionContext, auditTarget: GoalRecord): GoalRecord {
+		accountProgress(ctx);
+		const latest = state.goal;
+		if (!latest || latest.id !== auditTarget.id || latest.status !== "active") {
+			throw new Error("The goal changed state while completion was being verified. Re-run completion against the current goal.");
+		}
+		if (completionRelevantState(latest) !== completionRelevantState(auditTarget)) {
+			throw new Error("The goal changed while completion was being verified. Re-run the auditor against the current goal revision.");
+		}
+		const completed: GoalRecord = {
+			...latest,
+			status: "complete",
+			stopReason: "agent",
+			updatedAt: nowIso(),
+		};
+		state.goal = writeActiveGoalFile(ctx, completed);
+		return state.goal;
+	}
+
 	function persist(ctx?: ExtensionContext): void {
 		const current = state.goal;
 		if (current) {
 			state.goal = { ...current, updatedAt: nowIso() };
 			if (ctx) {
-				syncGoalPromptFromDisk(ctx);
 				const next = state.goal;
-				if (next) state.goal = next.status === "complete" ? archiveGoalFile(ctx, next) : writeActiveGoalFile(ctx, next);
+				if (next) {
+					state.goal = next.status === "complete"
+						? archiveActiveGoalFileCas(ctx, next, next)
+						: commitExistingGoalMutation(ctx, next);
+				}
 			}
 		}
 		pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
@@ -939,6 +1023,26 @@ export default function goalExtension(pi: ExtensionAPI): void {
 	}
 
 	function loadState(ctx: ExtensionContext): void {
+		// A prior completion may have written its deterministic archive but failed
+		// to delete the completed active file. Retry that idempotent transition on
+		// every startup before constructing the open-goal pool.
+		for (const completed of readCompletedActiveGoalFiles(ctx)) {
+			try {
+				const archived = archiveGoalFile(ctx, completed);
+				try {
+					appendGoalEvent(ctx, {
+						type: "goal_completed",
+						goalId: completed.id,
+						archivePath: archived.archivedPath,
+						at: nowIso(),
+					});
+				} catch {
+					// Ledger append failure does not invalidate a completed archive.
+				}
+			} catch (error) {
+				console.warn(`[pi-goal] Failed to recover completed goal archive ${completed.id}: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
 		goalsById = readActiveGoalPool(ctx);
 		focusedGoalId = null;
 		let focusEntry: GoalFocusEntry | null = null;
@@ -1004,9 +1108,10 @@ export default function goalExtension(pi: ExtensionAPI): void {
 
 	function archiveCurrentGoal(ctx: ExtensionContext, reason: StopReason | undefined): GoalRecord | null {
 		if (!state.goal) return null;
-		let archived = mergeGoalPromptFromDisk(ctx, state.goal);
+		const expected = state.goal;
+		let archived = mergeGoalPromptFromDisk(ctx, expected);
 		archived = { ...archived, status: archived.status === "complete" ? "complete" : "paused", stopReason: reason };
-		return archiveGoalFile(ctx, archived);
+		return archiveActiveGoalFileCas(ctx, expected, archived);
 	}
 
 	function stopActiveGoal(status: Exclude<GoalStatus, "active">, reason: StopReason | undefined, ctx: ExtensionContext): void {
@@ -1413,11 +1518,16 @@ Verification contract:
 		continuationTimer.unref?.();
 	}
 
-	function replaceGoal(config: GoalCreationConfig, ctx: ExtensionContext, startNow = true, verificationContract?: string, taskList?: GoalTaskList, sourcePlanId?: string): void {
+	function replaceGoal(config: GoalCreationConfig, ctx: ExtensionContext, startNow = true, verificationContract?: string, taskList?: GoalTaskList, sourcePlan?: PlanRecord): void {
 		const goal = createGoal(config);
 		if (verificationContract) goal.verificationContract = verificationContract;
 		if (taskList) goal.taskList = taskList;
-		if (sourcePlanId) goal.sourcePlanId = sourcePlanId;
+		if (sourcePlan) {
+			goal.sourcePlanId = sourcePlan.id;
+			goal.sourcePlanRevision = sourcePlan.revision;
+			goal.sourcePlanContentHash = sourcePlan.contentHash;
+			goal.sourcePlanPath = sourcePlan.archivedPath ?? sourcePlan.activePath;
+		}
 		// Persist the complete record before changing in-memory/session focus. This
 		// keeps failed goal writes from leaving a phantom focused goal.
 		const persistedGoal = writeActiveGoalFile(ctx, goal);
@@ -1625,22 +1735,16 @@ Verification contract:
 	}
 
 	function persistPlan(ctx: ExtensionContext): void {
+		const localPlan = activePlan;
 		withPlanLock(ctx, () => {
 			const diskPlan = readLatestActivePlan(ctx);
-			if (
-				!activePlan
-				|| diskPlan?.id !== activePlan.id
-				|| diskPlan.updatedAt !== activePlan.updatedAt
-				|| diskPlan.status !== activePlan.status
-				|| diskPlan.plan !== activePlan.plan
-				|| diskPlan.topic !== activePlan.topic
-			) {
+			if (!samePlanRevision(diskPlan, localPlan)) {
 				// Another session replaced, cleared, or revised this plan. This stale
 				// session relinquishes Plan Mode instead of overwriting newer state.
 				activePlan = null;
 				return;
 			}
-			activePlan = writeActivePlanFile(ctx, activePlan);
+			activePlan = writeActivePlanFile(ctx, localPlan!);
 		});
 		pi.appendEntry("pi-goal-plan-state", { version: 1, plan: activePlan });
 	}
@@ -1648,14 +1752,16 @@ Verification contract:
 	function loadPlanState(ctx: ExtensionContext): void {
 		activePlan = readLatestActivePlan(ctx);
 		if (!activePlan) return;
-		const planId = activePlan.id;
-		const convertedGoal = Array.from(goalsById.values()).find((goal) => goal.sourcePlanId === planId);
+		const loadedPlan = activePlan;
+		const convertedGoal = Array.from(goalsById.values()).find((goal) => sourcePlanMatches(goal, loadedPlan));
 		if (!convertedGoal) return;
 		try {
-			withPlanLock(ctx, () => {
+			const archived = withPlanLock(ctx, () => {
 				const diskPlan = readLatestActivePlan(ctx);
-				if (diskPlan && diskPlan.id === planId) archivePlanFile(ctx, diskPlan);
+				if (!diskPlan || !sourcePlanMatches(convertedGoal, diskPlan)) return null;
+				return archivePlanFile(ctx, diskPlan);
 			});
+			if (!archived) return;
 			activePlan = null;
 			pi.appendEntry("pi-goal-plan-state", { version: 1, plan: null });
 		} catch (error) {
@@ -1666,6 +1772,7 @@ Verification contract:
 	function startPlan(topic: string, ctx: ExtensionContext): PlanRecord {
 		const trimmed = topic.trim();
 		if (!trimmed) throw new Error("Plan topic must not be empty.");
+		if (trimmed.length > MAX_PLAN_TOPIC_LENGTH) throw new Error(`Plan topic exceeds the ${MAX_PLAN_TOPIC_LENGTH}-character limit.`);
 		const next = withPlanLock(ctx, () => {
 			const diskPlan = readLatestActivePlan(ctx);
 			if (diskPlan) archivePlanFile(ctx, diskPlan);
@@ -1675,6 +1782,7 @@ Verification contract:
 		clearActiveAccounting();
 		confirmationIntent = null;
 		tweakDraftingFor = null;
+		planApproval = null;
 		activePlan = next;
 		pi.appendEntry("pi-goal-plan-state", { version: 1, plan: activePlan });
 		syncGoalTools();
@@ -1693,6 +1801,7 @@ Verification contract:
 			return archivePlanFile(ctx, diskPlan);
 		});
 		activePlan = null;
+		planApproval = null;
 		pi.appendEntry("pi-goal-plan-state", { version: 1, plan: null });
 		syncGoalTools();
 		updateUI(ctx);
@@ -1970,6 +2079,20 @@ Verification contract:
 		description: "Show the active durable plan.",
 		handler: async (_rawArgs, ctx) => ctx.ui.notify(planStatusText(activePlan), "info"),
 	});
+	pi.registerCommand("plan-approve", {
+		description: "Explicitly approve the current saved plan revision for one execution.",
+		handler: async (_rawArgs, ctx) => {
+			const approved = withPlanLock(ctx, () => {
+				const diskPlan = readLatestActivePlan(ctx);
+				if (!activePlan || !samePlanRevision(diskPlan, activePlan) || diskPlan?.status !== "awaiting_approval") {
+					throw new Error("No current saved plan revision is available to approve.");
+				}
+				return diskPlan;
+			});
+			planApproval = { planId: approved.id, revision: approved.revision, contentHash: approved.contentHash, source: "command" };
+			ctx.ui.notify(`Approved plan ${approved.id} revision ${approved.revision} for one execution.`, "info");
+		},
+	});
 	pi.registerCommand("plan-clear", {
 		description: "Archive and clear the active plan without creating a goal.",
 		handler: async (_rawArgs, ctx) => {
@@ -2109,7 +2232,7 @@ Verification contract:
 			"Call start_plan when the user explicitly asks to investigate, analyze, or plan before implementation.",
 			"Plan Mode is instruction-guided: use tools read-only, do not modify project files, and save the finished plan with save_plan.",
 		],
-		parameters: Type.Object({ topic: Type.String({ description: "What to investigate and plan." }) }),
+		parameters: Type.Object({ topic: Type.String({ maxLength: MAX_PLAN_TOPIC_LENGTH, description: `What to investigate and plan (maximum ${MAX_PLAN_TOPIC_LENGTH} characters).` }) }),
 		executionMode: "sequential",
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const plan = startPlan(params.topic, ctx);
@@ -2132,23 +2255,26 @@ Verification contract:
 			"Call save_plan only after enough read-only investigation to produce a reliable implementation plan.",
 			"save_plan ends the planning turn. Do not implement until the user explicitly approves.",
 		],
-		parameters: Type.Object({ plan: Type.String({ description: "Complete Markdown implementation plan, including evidence, risks, steps, and verification." }) }),
+		parameters: Type.Object({ plan: Type.String({ maxLength: MAX_PLAN_LENGTH, description: `Complete Markdown implementation plan (maximum ${MAX_PLAN_LENGTH} characters), including evidence, risks, steps, and verification.` }) }),
 		executionMode: "sequential",
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			if (!activePlan) throw new Error("save_plan requires an active plan. Call start_plan first.");
 			const planText = params.plan.trim();
 			if (!planText) throw new Error("save_plan requires non-empty plan text.");
+			if (planText.length > MAX_PLAN_LENGTH) throw new Error(`save_plan plan exceeds the ${MAX_PLAN_LENGTH}-character limit.`);
+			const expectedPlan = activePlan;
 			activePlan = withPlanLock(ctx, () => {
 				const diskPlan = readLatestActivePlan(ctx);
-				if (!diskPlan || diskPlan.id !== activePlan?.id) {
-					throw new Error("The active plan was replaced by another session. Re-open Plan Mode before saving.");
+				if (!samePlanRevision(diskPlan, expectedPlan)) {
+					throw new Error("The active plan changed in another session. Re-open Plan Mode before saving.");
 				}
-				return writeActivePlanFile(ctx, { ...diskPlan, status: "awaiting_approval", plan: planText, updatedAt: nowIso() });
+				return writeActivePlanFile(ctx, revisePlan(diskPlan!, { status: "awaiting_approval", plan: planText }));
 			});
+			planApproval = null;
 			pi.appendEntry("pi-goal-plan-state", { version: 1, plan: activePlan });
 			return {
-				content: [{ type: "text", text: `Plan saved for approval: ${activePlan.activePath}\n\n${planText}` }],
-				details: { plan: activePlan },
+				content: [{ type: "text", text: `Plan saved for approval: ${activePlan.activePath} (revision ${activePlan.revision}, sha256 ${activePlan.contentHash})` }],
+				details: { planId: activePlan.id, path: activePlan.activePath, revision: activePlan.revision, contentHash: activePlan.contentHash },
 				terminate: true,
 			};
 		},
@@ -2160,47 +2286,91 @@ Verification contract:
 	pi.registerTool(defineTool({
 		name: EXECUTE_PLAN_TOOL_NAME,
 		label: "Execute Plan",
-		description: "After explicit user approval, archive the active plan and convert it into a focused goal with tasks. No confirmation dialog.",
+		description: "After revision-bound user or UI approval, archive the active plan and convert it into a focused goal with tasks.",
 		promptSnippet: "Convert an approved durable plan into an executable goal and task list.",
 		promptGuidelines: [
 			"Call execute_plan only after the user explicitly approves the saved plan or clearly says to execute it.",
 			"Translate the approved plan faithfully into tasks. Do not silently broaden or rewrite it.",
 		],
 		parameters: Type.Object({
-			objective: Type.Optional(Type.String({ description: "Goal objective. Defaults to the approved plan text." })),
+			objective: Type.Optional(Type.String({ maxLength: MAX_PLAN_OBJECTIVE_LENGTH, description: `Goal objective (maximum ${MAX_PLAN_OBJECTIVE_LENGTH} characters). Defaults to a bounded summary linked to the approved plan.` })),
 			tasks: Type.Optional(Type.Array(Type.Object({
 				id: Type.String(),
 				title: Type.String(),
 				verificationContract: Type.Optional(Type.String()),
 				lightweightSubtasks: Type.Optional(Type.Boolean()),
 				subtasks: Type.Optional(Type.Any()),
-			}))),
+			}), { maxItems: MAX_INITIAL_TASKS })),
 			sisyphus: Type.Optional(Type.Boolean()),
 		}),
 		executionMode: "sequential",
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			if (!activePlan || activePlan.status !== "awaiting_approval" || !activePlan.plan) {
+				planApproval = null;
 				throw new Error("execute_plan requires a saved plan awaiting user approval.");
 			}
-			const objective = params.objective?.trim() || activePlan.plan;
-			const tasks = normalizeDirectTasks(params.tasks);
-			const settings = loadGoalSettings(ctx.cwd);
-			const depthViolation = tasks ? findSubtaskDepthViolation(tasks, settings.subtaskDepth ?? 1) : undefined;
-			if (depthViolation) throw new Error(depthViolation);
-			const duplicateId = tasks ? firstDuplicateTaskId(tasks) : undefined;
-			if (duplicateId) throw new Error(`Duplicate task id: ${duplicateId}`);
-
 			const approvedPlan = activePlan;
+
+			// Validate every conversion parameter before asking the user. Any invalid
+			// attempt expires prior approval, including command/current-turn tokens.
+			let objective: string;
+			let tasks: GoalTask[] | undefined;
+			try {
+				const explicitObjective = params.objective?.trim();
+				if (explicitObjective && explicitObjective.length > MAX_PLAN_OBJECTIVE_LENGTH) {
+					throw new Error(`execute_plan objective exceeds the ${MAX_PLAN_OBJECTIVE_LENGTH}-character limit.`);
+				}
+				objective = explicitObjective || boundedPlanObjective(approvedPlan);
+				if (objective.length > MAX_PLAN_OBJECTIVE_LENGTH) throw new Error(`execute_plan objective exceeds the ${MAX_PLAN_OBJECTIVE_LENGTH}-character limit.`);
+				if (Array.isArray(params.tasks) && params.tasks.length > MAX_INITIAL_TASKS) throw new Error(`Task list cannot exceed ${MAX_INITIAL_TASKS} tasks.`);
+				tasks = normalizeDirectTasks(params.tasks);
+				const settings = loadGoalSettings(ctx.cwd);
+				const depthViolation = tasks ? findSubtaskDepthViolation(tasks, settings.subtaskDepth ?? 1) : undefined;
+				if (depthViolation) throw new Error(depthViolation);
+				const duplicateId = tasks ? firstDuplicateTaskId(tasks) : undefined;
+				if (duplicateId) throw new Error(`Duplicate task id: ${duplicateId}`);
+			} catch (error) {
+				planApproval = null;
+				throw error;
+			}
+
+			const tokenMatches = planApproval?.planId === approvedPlan.id
+				&& planApproval.revision === approvedPlan.revision
+				&& planApproval.contentHash === approvedPlan.contentHash;
+			if (!tokenMatches) {
+				planApproval = null;
+				if (!ctx.hasUI) throw new Error("execute_plan requires explicit approval of this exact plan revision; headless execution fails closed.");
+				let confirmed = false;
+				try {
+					confirmed = await ctx.ui.confirm("Approve and execute plan?", `Plan ${approvedPlan.id}, revision ${approvedPlan.revision}\nSHA-256: ${approvedPlan.contentHash}`);
+				} catch {
+					confirmed = false;
+				}
+				if (!confirmed) {
+					planApproval = null;
+					throw new Error("execute_plan requires explicit approval of this exact plan revision.");
+				}
+				planApproval = { planId: approvedPlan.id, revision: approvedPlan.revision, contentHash: approvedPlan.contentHash, source: "ui" };
+			}
+
 			const taskList = tasks && tasks.length > 0
 				? { tasks, blockCompletion: false, proposedAt: nowIso() }
 				: undefined;
-			const archivedPlan = withPlanLock(ctx, () => {
-				const diskPlan = readLatestActivePlan(ctx);
-				if (!diskPlan || diskPlan.id !== approvedPlan.id || diskPlan.status !== "awaiting_approval") {
-					throw new Error("The approved plan was replaced or cleared by another session.");
+			let archivedPlan: PlanRecord;
+			try {
+				archivedPlan = withPlanLock(ctx, () => {
+					const diskPlan = readLatestActivePlan(ctx);
+				if (!samePlanRevision(diskPlan, approvedPlan) || diskPlan?.status !== "awaiting_approval") {
+					planApproval = null;
+					throw new Error("The approved plan revision was replaced, revised, or cleared by another session.");
 				}
+				if (planApproval?.planId !== diskPlan.id || planApproval.revision !== diskPlan.revision || planApproval.contentHash !== diskPlan.contentHash) {
+					throw new Error("Approval for this plan revision is missing or was already consumed.");
+				}
+				planApproval = null;
+				const conversionPlan = { ...diskPlan, archivedPath: archivedPlanPathFor(ctx, diskPlan) };
 				const currentPool = readActiveGoalPool(ctx);
-				const existingGoal = Array.from(currentPool.values()).find((goal) => goal.sourcePlanId === diskPlan.id);
+				const existingGoal = Array.from(currentPool.values()).find((goal) => sourcePlanMatches(goal, diskPlan));
 				if (existingGoal) {
 					goalsById.set(existingGoal.id, existingGoal);
 					setFocusedGoalId(existingGoal.id, ctx, "selected");
@@ -2211,16 +2381,21 @@ Verification contract:
 						false,
 						undefined,
 						taskList,
-						diskPlan.id,
+						conversionPlan,
 					);
 				}
 				// The complete goal now exists durably. If the process exits before
 				// this archive, loadPlanState will detect sourcePlanId and finish the
 				// transition without creating a duplicate goal.
-				return archivePlanFile(ctx, diskPlan);
-			});
+					return archivePlanFile(ctx, conversionPlan);
+				});
+			} catch (error) {
+				planApproval = null;
+				throw error;
+			}
 			if (!state.goal) throw new Error("Plan conversion failed to create a goal.");
 			activePlan = null;
+			planApproval = null;
 			pi.appendEntry("pi-goal-plan-state", { version: 1, plan: null });
 			beginAccounting();
 			return {
@@ -2259,12 +2434,13 @@ Verification contract:
 				verificationContract: Type.Optional(Type.String()),
 				lightweightSubtasks: Type.Optional(Type.Boolean()),
 				subtasks: Type.Optional(Type.Any()),
-			}))),
+			}), { maxItems: MAX_INITIAL_TASKS })),
 		}),
 		executionMode: "sequential",
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const objective = params.objective.trim();
 			if (!objective) throw new Error("create_goal requires a non-empty objective.");
+			if (Array.isArray(params.tasks) && params.tasks.length > MAX_INITIAL_TASKS) throw new Error(`Task list cannot exceed ${MAX_INITIAL_TASKS} tasks.`);
 			if (activePlan) {
 				return {
 					content: [{ type: "text", text: "Plan Mode is active. Save and execute the plan after user approval, or /plan-clear before creating an unrelated goal." }],
@@ -2829,16 +3005,9 @@ ${objective}` : objective,
 				} catch {
 					// Ledger append failure should not block completion
 				}
-				accountProgress(ctx);
+				markGoalCompleteAfterAccounting(ctx, auditTarget);
 				auditProgress = null;
 				goalWidgetComponent?.invalidate();
-				state.goal = {
-					...auditTarget,
-					status: "complete",
-					stopReason: "agent",
-					updatedAt: nowIso(),
-				};
-				state.goal = writeActiveGoalFile(ctx, state.goal);
 				pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
 				turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 				resetGetGoalNudgeState(state.goal?.id);
@@ -2895,17 +3064,10 @@ ${objective}` : objective,
 				} catch {
 					// Ledger append failure should not block completion
 				}
-				// Set goal complete in memory (defer archival to turn_end)
-				accountProgress(ctx);
+				// Set goal complete in memory (defer archival to turn_end).
+				markGoalCompleteAfterAccounting(ctx, auditTarget);
 				auditProgress = null;
 				goalWidgetComponent?.invalidate();
-				state.goal = {
-					...auditTarget,
-					status: "complete",
-					stopReason: "agent",
-					updatedAt: nowIso(),
-				};
-				state.goal = writeActiveGoalFile(ctx, state.goal);
 				pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
 				turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 				resetGetGoalNudgeState(state.goal?.id);
@@ -3027,15 +3189,8 @@ ${objective}` : objective,
 					} catch {
 						// Ledger append failure should not block completion
 					}
-					// Set goal complete in memory (defer archival to turn_end)
-					accountProgress(ctx);
-					state.goal = {
-						...auditTarget,
-						status: "complete",
-						stopReason: "agent",
-						updatedAt: nowIso(),
-					};
-					state.goal = writeActiveGoalFile(ctx, state.goal);
+					// Set goal complete in memory (defer archival to turn_end).
+					markGoalCompleteAfterAccounting(ctx, auditTarget);
 					pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
 					turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 					resetGetGoalNudgeState(state.goal?.id);
@@ -3123,20 +3278,12 @@ ${objective}` : objective,
 				display: true,
 				details: { phase: "approved", goalId: auditTarget.id, auditor: auditor.model },
 			});
-			// Account for any remaining elapsed time.
-			// Defer archival: set goal complete in-memory + write active file WITHOUT
-			// archiving. Archival happens at turn_end so the agent can see the auditor
-			// approval before the goal is archived.
-			accountProgress(ctx);
+			// Account for any remaining elapsed time, then complete the exact
+			// semantically-audited goal revision. Archival remains deferred to
+			// turn_end so the agent can see the approval first.
+			markGoalCompleteAfterAccounting(ctx, auditTarget);
 			auditProgress = null;
 			goalWidgetComponent?.invalidate();
-			state.goal = {
-				...auditTarget,
-				status: "complete",
-				stopReason: "agent",
-				updatedAt: nowIso(),
-			};
-			state.goal = writeActiveGoalFile(ctx, state.goal);
 			pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
 			turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 			resetGetGoalNudgeState(state.goal?.id);
@@ -3354,12 +3501,15 @@ ${objective}` : objective,
 			const nextAction = params.nextAction.trim();
 			if (!summary || !nextAction) throw new Error("checkpoint_goal requires non-empty summary and nextAction.");
 			const now = nowIso();
-			state.goal = {
-				...state.goal,
+			const expectedGoal = state.goal;
+			state.goal = mutateActiveGoalFileCas(ctx, expectedGoal, (latest) => ({
+				...latest,
 				checkpoint: { summary: summary.slice(0, 2000), nextAction: nextAction.slice(0, 1000), updatedAt: now },
 				updatedAt: now,
-			};
-			setGoal(state.goal, ctx);
+			}));
+			pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
+			syncGoalTools();
+			updateUI(ctx);
 			return {
 				content: [{ type: "text", text: `Checkpoint saved. Next: ${truncateText(nextAction, 160)}` }],
 				details: goalDetails(state.goal),
@@ -3736,6 +3886,21 @@ promptGuidelines: [
 		},
 	}));
 
+	pi.on("input", async (event) => {
+		if (event.source === "extension") return { action: "continue" as const };
+		if (activePlan?.status === "awaiting_approval" && isClearPlanApproval(event.text)) {
+			planApproval = {
+				planId: activePlan.id,
+				revision: activePlan.revision,
+				contentHash: activePlan.contentHash,
+				source: "user-turn",
+			};
+		} else if (planApproval?.source === "user-turn") {
+			planApproval = null;
+		}
+		return { action: "continue" as const };
+	});
+
 	pi.on("context", async (event): Promise<{ messages: typeof event.messages } | undefined> => {
 		let changed = false;
 		const latestGoalEventIndex = new Map<string, number>();
@@ -3830,6 +3995,7 @@ promptGuidelines: [
 
 	pi.on("turn_end", async (event, ctx) => {
 		const message = event.message as AssistantMessageLike;
+		if (activePlan !== null && planApproval?.source === "user-turn") planApproval = null;
 		if (confirmationIntent !== null || tweakDraftingFor !== null || activePlan !== null) return;
 		const tokens = assistantTurnTokens(message);
 		accountProgress(ctx, { completedTurnTokens: tokens });

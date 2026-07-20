@@ -12,7 +12,7 @@ interface GoalCheckpoint {
 }
 ```
 
-`checkpoint_goal` updates the focused goal atomically. Serialization, active/continuation prompts, and post-compaction goal summaries include it.
+All existing-active-goal writes use a storage-level wrapper that enters the per-goal mutation lock and checks revision/content-hash CAS; checkpoint, task, pause/resume, tweak, accounting, completion-state, and archive/delete paths cannot bypass it. New goal creation writes directly because its id/path is fresh, while archival uses a dedicated locked CAS protocol to avoid nested-lock deadlocks. `checkpoint_goal` applies its update only to the matching disk revision so unrelated newer fields survive or the stale mutation rejects. Serialization, active/continuation prompts, and post-compaction goal summaries include it.
 
 ## Direct creation
 
@@ -24,11 +24,13 @@ Store one active project plan under `.pi/plans/`:
 
 ```ts
 interface PlanRecord {
-  version: 1;
+  version: 2;
   id: string;
   topic: string;
   status: "investigating" | "awaiting_approval";
   plan?: string;
+  revision: number;
+  contentHash: string;
   createdAt: string;
   updatedAt: string;
   activePath?: string;
@@ -40,10 +42,13 @@ Add safe atomic Markdown storage parallel to goal storage. Restore the latest sa
 
 ## Plan tools
 
-- `start_plan(topic)` creates/replaces the active plan and returns the investigation contract.
-- `save_plan(plan)` persists the finished plan and enters `awaiting_approval`.
-- `execute_plan(objective?, tasks?)` requires an awaiting plan, archives it, and creates/focuses a goal immediately.
-- `/plan`, `/plan-status`, and `/plan-clear` provide user controls.
+- `start_plan(topic)` accepts at most 1,000 characters, creates/replaces the active plan, and returns the investigation contract.
+- `save_plan(plan)` rejects content over 100,000 characters, CAS-persists the finished plan, and enters `awaiting_approval`; its result is a bounded id/path/revision/hash acknowledgement.
+- `execute_plan(objective?, tasks?)` validates all parameters before prompting, limits explicit or derived objectives to 2,000 characters, requires one-shot approval for the exact id/revision/hash, CAS-archives that revision, and creates/focuses a goal immediately. Any failed attempt clears approval. Recovery and deduplication match id+revision+hash, with id-only fallback only for links where both fingerprint fields are absent.
+- Bounded clear English and Chinese natural-language approval is captured only from Pi's `input` event with `interactive`/`rpc` origin in the current turn; extension input never approves. `/plan-approve` and an interactive UI prompt are explicit alternatives; headless paths fail closed.
+- `/plan`, `/plan-status`, `/plan-approve`, and `/plan-clear` provide user controls.
+
+Legacy v1 plan files remain readable and receive a derived revision 1/content hash in memory.
 
 Plan state is injected from `before_agent_start`; tools remain available. No tool-call permission interceptor is added.
 

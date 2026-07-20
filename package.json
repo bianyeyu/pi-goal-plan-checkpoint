@@ -1,7 +1,7 @@
 {
   "name": "pi-goal-x",
-  "version": "0.19.0-plan.1",
-  "description": "Persistent Goal and Plan workflow for pi with natural-language creation, structured tasks, durable checkpoints, auto-continuation, and completion audits.",
+  "version": "0.19.0-plan.2",
+  "description": "Persistent Goal and CAS-safe Plan workflow for pi with revision-bound approval, structured tasks, durable checkpoints, auto-continuation, and completion audits.",
   "license": "MIT",
   "author": "pi-goal-x contributors",
   "type": "module",

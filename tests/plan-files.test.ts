@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { createPlan } from "../extensions/plan-record.ts";
+import { createPlan, normalizePlanRecord } from "../extensions/plan-record.ts";
 import {
 	archivePlanFile,
 	parsePlanFile,
@@ -17,6 +17,21 @@ import {
 function fixture(): { cwd: string } {
 	return { cwd: mkdtempSync(path.join(tmpdir(), "pi-goal-plan-")) };
 }
+
+test("legacy v1 plan records derive a revision/content hash", () => {
+	const legacy = normalizePlanRecord({
+		version: 1,
+		id: "legacy-plan",
+		topic: "Legacy topic",
+		status: "awaiting_approval",
+		plan: "Legacy body",
+		createdAt: "2026-01-01T00:00:00.000Z",
+		updatedAt: "2026-01-01T00:00:00.000Z",
+	});
+	assert.equal(legacy?.version, 2);
+	assert.equal(legacy?.revision, 1);
+	assert.match(legacy?.contentHash ?? "", /^[a-f0-9]{64}$/);
+});
 
 test("plan files persist investigation and approval state in Markdown", () => {
 	const ctx = fixture();

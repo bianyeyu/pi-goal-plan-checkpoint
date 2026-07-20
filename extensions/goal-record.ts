@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 export type GoalStatus = "active" | "paused" | "complete";
 export type StopReason = "user" | "agent";
 export type GoalEventKind = "checkpoint" | "stale" | "drafting";
@@ -47,7 +49,13 @@ export interface GoalRecord {
 	updatedAt: string;
 	activePath?: string;
 	archivedPath?: string;
+	/** Optimistic mutation fingerprint. Legacy records derive revision 1 on read. */
+	revision?: number;
+	contentHash?: string;
 	sourcePlanId?: string;
+	sourcePlanRevision?: number;
+	sourcePlanContentHash?: string;
+	sourcePlanPath?: string;
 	stopReason?: StopReason;
 	// Set by the agent's pause_goal tool. Cleared when the goal becomes active again.
 	pauseReason?: string;
@@ -127,6 +135,16 @@ function cloneGoalTask(task: GoalTask): GoalTask {
 		...task,
 		subtasks: task.subtasks ? task.subtasks.map(cloneGoalTask) : undefined,
 	};
+}
+
+export function goalContentHash(goal: GoalRecord): string {
+	const canonical = cloneGoal(goal) as unknown as Record<string, unknown>;
+	delete canonical.activePath;
+	delete canonical.archivedPath;
+	delete canonical.updatedAt;
+	delete canonical.revision;
+	delete canonical.contentHash;
+	return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
 
 export function cloneGoal(goal: GoalRecord): GoalRecord {
@@ -256,7 +274,7 @@ export function normalizeGoalRecord(value: unknown): GoalRecord | null {
 		status = "active";
 	}
 
-	return {
+	const normalized: GoalRecord = {
 		id: typeof raw.id === "string" && raw.id ? safeIdPart(raw.id) : newGoalId(),
 		objective,
 		status,
@@ -267,7 +285,12 @@ export function normalizeGoalRecord(value: unknown): GoalRecord | null {
 		updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : timestamp,
 		activePath: typeof raw.activePath === "string" ? raw.activePath : undefined,
 		archivedPath: typeof raw.archivedPath === "string" ? raw.archivedPath : undefined,
+		revision: typeof raw.revision === "number" && Number.isSafeInteger(raw.revision) && raw.revision > 0 ? raw.revision : 1,
+		contentHash: typeof raw.contentHash === "string" ? raw.contentHash : undefined,
 		sourcePlanId: typeof raw.sourcePlanId === "string" && raw.sourcePlanId.trim() ? safeIdPart(raw.sourcePlanId) : undefined,
+		sourcePlanRevision: typeof raw.sourcePlanRevision === "number" && Number.isSafeInteger(raw.sourcePlanRevision) && raw.sourcePlanRevision > 0 ? raw.sourcePlanRevision : undefined,
+		sourcePlanContentHash: typeof raw.sourcePlanContentHash === "string" && raw.sourcePlanContentHash.trim() ? raw.sourcePlanContentHash : undefined,
+		sourcePlanPath: typeof raw.sourcePlanPath === "string" && raw.sourcePlanPath.trim() ? normalizeRelPath(raw.sourcePlanPath) : undefined,
 		stopReason: raw.stopReason === "agent" || raw.stopReason === "user" ? raw.stopReason : undefined,
 		pauseReason: typeof raw.pauseReason === "string" && raw.pauseReason.trim() ? raw.pauseReason : undefined,
 		pauseSuggestedAction: typeof raw.pauseSuggestedAction === "string" && raw.pauseSuggestedAction.trim() ? raw.pauseSuggestedAction : undefined,
@@ -276,4 +299,6 @@ export function normalizeGoalRecord(value: unknown): GoalRecord | null {
 		checkpoint: normalizeCheckpoint(raw.checkpoint),
 		verificationContract: typeof raw.verificationContract === "string" ? raw.verificationContract : undefined,
 	};
+	const calculatedHash = goalContentHash(normalized);
+	return { ...normalized, contentHash: calculatedHash };
 }

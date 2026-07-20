@@ -239,7 +239,7 @@ test("sync while paused: status stays paused, objective changed on disk", () => 
 		const originalObj = "Paused goal objective";
 		const newObj = "Updated while paused";
 
-		const goal = makeGoal({ objective: originalObj, status: "paused" });
+		const goal = makeGoal({ objective: originalObj, status: "paused", autoContinue: false });
 		const paused = writeActiveGoalFile(ctx, goal);
 		assert.equal(paused.status, "paused");
 		assert.equal(paused.objective, originalObj);
