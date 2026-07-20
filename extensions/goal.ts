@@ -137,6 +137,27 @@ import { buildGoalRunningNotification } from "./widgets/goal-notifications.ts";
 import { GoalWidgetComponent, type AuditorWidgetProgress } from "./widgets/goal-widget.ts";
 import { showEscapeDialog, type EscapeDialogResult } from "./widgets/goal-escape-dialog.ts";
 import { showTaskListOverlay } from "./widgets/task-list-overlay.ts";
+import {
+	buildGoalWorkflowSnapshot,
+	GOAL_WORKFLOW_CHECKPOINT_REQUEST,
+	GOAL_WORKFLOW_CHECKPOINT_RESPONSE,
+	GOAL_WORKFLOW_COMPLETION_GATE_REGISTRATION,
+	GOAL_WORKFLOW_HOST_READY,
+	GOAL_WORKFLOW_LIFECYCLE_ABORTED,
+	GOAL_WORKFLOW_LIFECYCLE_PAUSED,
+	GOAL_WORKFLOW_LIFECYCLE_RESUMED,
+	GOAL_WORKFLOW_SNAPSHOT_REQUEST,
+	GOAL_WORKFLOW_SNAPSHOT_RESPONSE,
+	MAX_WORKFLOW_COMPLETION_SUMMARY_LENGTH,
+	MAX_WORKFLOW_VERIFICATION_SUMMARY_LENGTH,
+	parseCheckpointRequest,
+	parseCompletionGateRegistration,
+	parseSnapshotRequest,
+	requestCompletionGates,
+	type GoalWorkflowLifecycleEvent,
+	type GoalWorkflowSnapshot,
+	type GoalWorkflowSnapshotResponse,
+} from "./goal-workflow-protocol.ts";
 
 import {
 	abortGoalCommandMessage,
@@ -501,8 +522,102 @@ export default function goalExtension(pi: ExtensionAPI): void {
 	let debugMode = false;
 	let debugGoalCounter = 0;
 	let debugMockAuditTimer: ReturnType<typeof setInterval> | null = null;
+	let workflowCtx: ExtensionContext | null = null;
+	let workflowSessionGeneration = 0;
+	let workflowSessionClosing = true;
+	let workflowSessionAbortController: AbortController | null = null;
+	const completionGateIds = new Set<string>();
+	// Pi always supplies events; the fallback keeps older lightweight test/API mocks compatible.
+	const workflowEvents = (pi as ExtensionAPI & { events?: ExtensionAPI["events"] }).events ?? {
+		emit() {},
+		on() { return () => {}; },
+	};
 	const DEBUG_GOALS_DIR = ".pi/goals/debug";
 
+	function workflowSnapshot(ctx: ExtensionContext): GoalWorkflowSnapshot | null {
+		return state.goal ? buildGoalWorkflowSnapshot(ctx.cwd, state.goal) : null;
+	}
+
+	function emitWorkflowLifecycle(
+		channel: string,
+		ctx: ExtensionContext,
+		goalId: string,
+		reason: "user" | "agent",
+		action?: "aborted" | "cleared",
+		snapshot: GoalWorkflowSnapshot | null = workflowSnapshot(ctx),
+	): void {
+		const event: GoalWorkflowLifecycleEvent = {
+			version: 1,
+			eventId: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+			goalId,
+			reason,
+			at: nowIso(),
+			action,
+			snapshot: snapshot ?? undefined,
+		};
+		workflowEvents.emit(channel, event);
+	}
+
+	workflowEvents.on(GOAL_WORKFLOW_COMPLETION_GATE_REGISTRATION, (value) => {
+		const registration = parseCompletionGateRegistration(value);
+		if (!registration) return;
+		if (registration.action === "register") completionGateIds.add(registration.gateId);
+		else completionGateIds.delete(registration.gateId);
+	});
+
+	workflowEvents.on(GOAL_WORKFLOW_SNAPSHOT_REQUEST, (value) => {
+		const request = parseSnapshotRequest(value);
+		if (!request) return;
+		queueMicrotask(() => {
+			const ctx = workflowCtx;
+			let response: GoalWorkflowSnapshotResponse;
+			try {
+				if (!ctx) throw new Error("No active pi-goal session.");
+				reconcileFocusedGoalFromDisk(ctx);
+				const snapshot = workflowSnapshot(ctx);
+				response = snapshot
+					? { version: 1, requestId: request.requestId, ok: true, snapshot }
+					: { version: 1, requestId: request.requestId, ok: true };
+			} catch (error) {
+				response = { version: 1, requestId: request.requestId, ok: false, error: error instanceof Error ? error.message : String(error) };
+			}
+			workflowEvents.emit(GOAL_WORKFLOW_SNAPSHOT_RESPONSE, response);
+		});
+	});
+
+	workflowEvents.on(GOAL_WORKFLOW_CHECKPOINT_REQUEST, (value) => {
+		const request = parseCheckpointRequest(value);
+		if (!request) return;
+		queueMicrotask(() => {
+			const ctx = workflowCtx;
+			let response: GoalWorkflowSnapshotResponse;
+			try {
+				if (!ctx) throw new Error("No active pi-goal session.");
+				reconcileFocusedGoalFromDisk(ctx);
+				if (!state.goal || state.goal.status !== "active") throw new Error("Checkpoint requires a focused active goal.");
+				if (state.goal.id !== request.goalId || state.goal.revision !== request.expectedRevision || state.goal.contentHash !== request.expectedContentHash) {
+					throw new Error("Checkpoint expected revision/contentHash does not match the focused goal.");
+				}
+				const expected = state.goal;
+				const updatedAt = nowIso();
+				state.goal = mutateActiveGoalFileCas(ctx, expected, (latest) => ({
+					...latest,
+					checkpoint: { summary: request.summary, nextAction: request.nextAction, updatedAt },
+					updatedAt,
+				}));
+				const committedSnapshot = workflowSnapshot(ctx)!;
+				// The CAS is already durable. Session/UI notification failures must not
+				// turn the committed checkpoint into a false failure response.
+				try { pi.appendEntry(STATE_ENTRY, goalDetails(state.goal)); } catch { /* best effort */ }
+				try { syncGoalTools(); } catch { /* best effort */ }
+				try { updateUI(ctx); } catch { /* best effort */ }
+				response = { version: 1, requestId: request.requestId, ok: true, snapshot: committedSnapshot };
+			} catch (error) {
+				response = { version: 1, requestId: request.requestId, ok: false, error: error instanceof Error ? error.message : String(error) };
+			}
+			workflowEvents.emit(GOAL_WORKFLOW_CHECKPOINT_RESPONSE, response);
+		});
+	});
 
 	// Per-turn flags reset in turn_start (#4, C9 fix).
 	// goalWorkToolCalledThisTurn: tracks whether a real goal-work tool was called.
@@ -877,23 +992,60 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		return JSON.stringify(comparable);
 	}
 
-	function markGoalCompleteAfterAccounting(ctx: ExtensionContext, auditTarget: GoalRecord): GoalRecord {
+	function assertWorkflowCompletionOpen(ctx: ExtensionContext, generation: number, signal: AbortSignal | undefined): void {
+		if (signal?.aborted || workflowSessionClosing || workflowCtx !== ctx || workflowSessionGeneration !== generation) {
+			const error = new Error("Goal completion aborted because the session is closing.");
+			error.name = "AbortError";
+			throw error;
+		}
+	}
+
+	async function markGoalCompleteAfterAccounting(
+		ctx: ExtensionContext,
+		auditTarget: GoalRecord,
+		verificationSummary: string,
+		completionSummary: string | undefined,
+		generation: number,
+		signal: AbortSignal | undefined,
+	): Promise<{ ok: true; goal: GoalRecord } | { ok: false; error: string }> {
+		assertWorkflowCompletionOpen(ctx, generation, signal);
 		accountProgress(ctx);
-		const latest = state.goal;
-		if (!latest || latest.id !== auditTarget.id || latest.status !== "active") {
+		assertWorkflowCompletionOpen(ctx, generation, signal);
+		const gateTarget = state.goal;
+		if (!gateTarget || gateTarget.id !== auditTarget.id || gateTarget.status !== "active") {
 			throw new Error("The goal changed state while completion was being verified. Re-run completion against the current goal.");
 		}
-		if (completionRelevantState(latest) !== completionRelevantState(auditTarget)) {
+		// Accounting is the only state allowed to differ from the revision audited above.
+		if (completionRelevantState(gateTarget) !== completionRelevantState(auditTarget)) {
 			throw new Error("The goal changed while completion was being verified. Re-run the auditor against the current goal revision.");
 		}
-		const completed: GoalRecord = {
+
+		const externalGate = await requestCompletionGates(
+			workflowEvents,
+			[...completionGateIds],
+			buildGoalWorkflowSnapshot(ctx.cwd, gateTarget),
+			verificationSummary,
+			undefined,
+			signal,
+			completionSummary,
+		);
+		if (!externalGate.ok) return { ok: false, error: externalGate.error ?? "No approval received." };
+
+		assertWorkflowCompletionOpen(ctx, generation, signal);
+		reconcileFocusedGoalFromDisk(ctx);
+		assertWorkflowCompletionOpen(ctx, generation, signal);
+		const approvedTarget = state.goal;
+		if (!approvedTarget || approvedTarget.id !== gateTarget.id || approvedTarget.status !== "active"
+			|| approvedTarget.revision !== gateTarget.revision || approvedTarget.contentHash !== gateTarget.contentHash) {
+			throw new Error("The goal changed after external completion approval. Re-run completion against the current goal revision.");
+		}
+		state.goal = mutateActiveGoalFileCas(ctx, gateTarget, (latest) => ({
 			...latest,
 			status: "complete",
 			stopReason: "agent",
 			updatedAt: nowIso(),
-		};
-		state.goal = writeActiveGoalFile(ctx, completed);
-		return state.goal;
+		}));
+		return { ok: true, goal: state.goal };
 	}
 
 	function persist(ctx?: ExtensionContext): void {
@@ -1133,6 +1285,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
 			} catch {
 				// Ledger append failure should not crash pause
 			}
+			emitWorkflowLifecycle(GOAL_WORKFLOW_LIFECYCLE_PAUSED, ctx, next.id, reason === "agent" ? "agent" : "user");
 		}
 	}
 
@@ -1713,8 +1866,11 @@ Verification contract:
 		if (opts.replace) {
 			const replacementTarget = await chooseOpenGoal(ctx, "Replace which open goal?");
 			if (openGoals().length > 0 && !replacementTarget) return;
-			archiveCurrentGoal(ctx, "user");
+			const clearedGoal = state.goal;
+			const clearedSnapshot = clearedGoal ? workflowSnapshot(ctx) : null;
+			const archived = archiveCurrentGoal(ctx, "user");
 			setGoal(null, ctx, true, "cleared");
+			if (archived && clearedGoal) emitWorkflowLifecycle(GOAL_WORKFLOW_LIFECYCLE_ABORTED, ctx, clearedGoal.id, "user", "cleared", clearedSnapshot);
 		}
 		startGoalDrafting(topic, focus, ctx);
 	}
@@ -1879,6 +2035,7 @@ Verification contract:
 		beginAccounting();
 		resetGetGoalNudgeState(state.goal.id);
 		ctx.ui.notify("Goal resumed.", "info");
+		emitWorkflowLifecycle(GOAL_WORKFLOW_LIFECYCLE_RESUMED, ctx, state.goal.id, "user");
 		queueContinuation(ctx, true);
 		// Append ledger event for resumption
 		try {
@@ -1988,10 +2145,13 @@ Verification contract:
 			const selected = await chooseOpenGoal(ctx, "Clear which open goal?");
 			if (!selected) return;
 		}
+		const clearedGoal = state.goal;
+		const clearedSnapshot = clearedGoal ? workflowSnapshot(ctx) : null;
 		const archived = archiveCurrentGoal(ctx, "user");
 		const didArchive = !!archived;
 		resetGetGoalNudgeState(state.goal?.id);
 		setGoal(null, ctx, true, "cleared");
+		if (didArchive && clearedGoal) emitWorkflowLifecycle(GOAL_WORKFLOW_LIFECYCLE_ABORTED, ctx, clearedGoal.id, "user", "cleared", clearedSnapshot);
 		// Phase 5 D: also abort any in-flight drafting so the agent's next turn
 		// doesn't try to propose into a cleared slot.
 		const wasDrafting = confirmationIntent !== null;
@@ -2015,10 +2175,13 @@ Verification contract:
 			const selected = await chooseOpenGoal(ctx, "Abort which open goal?");
 			if (!selected) return;
 		}
+		const abortedGoal = state.goal;
+		const abortedSnapshot = abortedGoal ? workflowSnapshot(ctx) : null;
 		const archived = archiveCurrentGoal(ctx, "user");
 		const didArchive = !!archived;
 		resetGetGoalNudgeState(state.goal?.id);
 		setGoal(null, ctx, true, "aborted");
+		if (didArchive && abortedGoal) emitWorkflowLifecycle(GOAL_WORKFLOW_LIFECYCLE_ABORTED, ctx, abortedGoal.id, "user", "aborted", abortedSnapshot);
 		const wasDrafting = confirmationIntent !== null;
 		confirmationIntent = null;
 		syncGoalTools();
@@ -2916,12 +3079,18 @@ ${objective}` : objective,
 		],
 		parameters: Type.Object({
 			status: Type.Optional(StringEnum([COMPLETE_STATUS] as const, { description: "Set to complete only when the objective is achieved." })),
-			completionSummary: Type.Optional(Type.String({ description: "Concise completion claim and evidence summary passed to the independent auditor agent." })),
-			verificationSummary: Type.String({ description: "Required verification evidence showing what was checked before declaring completion. Must address every success criterion and any verification contract on the goal. Examples: 'Ran npm test (0 failures), re-read requirements and confirmed A1-A3 complete, grepped for remaining STP references (none found).' The exact requirements depend on the specific goal." }),
+			completionSummary: Type.Optional(Type.String({ maxLength: MAX_WORKFLOW_COMPLETION_SUMMARY_LENGTH, description: "Concise completion claim and evidence summary passed to the independent auditor agent." })),
+			verificationSummary: Type.String({ maxLength: MAX_WORKFLOW_VERIFICATION_SUMMARY_LENGTH, description: "Required verification evidence showing what was checked before declaring completion. Must address every success criterion and any verification contract on the goal. Examples: 'Ran npm test (0 failures), re-read requirements and confirmed A1-A3 complete, grepped for remaining STP references (none found).' The exact requirements depend on the specific goal." }),
 			confirmBypassAuditor: Type.Optional(Type.Boolean({ description: "Set to true to confirm bypassing the independent auditor when it is disabled in settings." })),
 		}, { additionalProperties: false }),
 		executionMode: "sequential",
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			if (typeof params.verificationSummary !== "string" || params.verificationSummary.length > MAX_WORKFLOW_VERIFICATION_SUMMARY_LENGTH) {
+				throw new Error(`complete_goal verificationSummary must not exceed ${MAX_WORKFLOW_VERIFICATION_SUMMARY_LENGTH} characters.`);
+			}
+			if (params.completionSummary !== undefined && (typeof params.completionSummary !== "string" || params.completionSummary.length > MAX_WORKFLOW_COMPLETION_SUMMARY_LENGTH)) {
+				throw new Error(`complete_goal completionSummary must not exceed ${MAX_WORKFLOW_COMPLETION_SUMMARY_LENGTH} characters.`);
+			}
 			reconcileFocusedGoalFromDisk(ctx);
 
 			// -- Phase 2: Status validation --
@@ -2968,6 +3137,32 @@ ${objective}` : objective,
 			}
 
 			const auditTarget = mergeGoalPromptFromDisk(ctx, state.goal);
+			const completionSessionGeneration = workflowSessionGeneration;
+			const sessionSignal = workflowSessionAbortController?.signal;
+			const completionSignal = signal && sessionSignal
+				? AbortSignal.any([signal, sessionSignal])
+				: signal ?? sessionSignal;
+			assertWorkflowCompletionOpen(ctx, completionSessionGeneration, completionSignal);
+			const commitCompletion = async () => {
+				try {
+					const completion = await markGoalCompleteAfterAccounting(
+						ctx,
+						auditTarget,
+						params.verificationSummary,
+						params.completionSummary,
+						completionSessionGeneration,
+						completionSignal,
+					);
+					return completion.ok ? null : {
+						content: [{ type: "text" as const, text: `Goal completion rejected by external completion gate.\n${completion.error}` }],
+						details: goalDetails(state.goal),
+					};
+				} finally {
+					stopAuditAnimation();
+					auditProgress = null;
+					goalWidgetComponent?.invalidate();
+				}
+			};
 			// Append ledger: completion requested
 			try {
 				appendGoalEvent(ctx, {
@@ -2986,6 +3181,8 @@ ${objective}` : objective,
 
 			// Check if auditor is disabled per-goal (user toggled it off during goal confirmation)
 			if (auditTarget.skipAuditor) {
+				const externalRejection = await commitCompletion();
+				if (externalRejection) return externalRejection;
 				pi.sendMessage<GoalAuditEventDetails>({
 					customType: GOAL_AUDIT_ENTRY,
 					content: `Goal completed — per-goal auditor disabled.`,
@@ -3005,9 +3202,6 @@ ${objective}` : objective,
 				} catch {
 					// Ledger append failure should not block completion
 				}
-				markGoalCompleteAfterAccounting(ctx, auditTarget);
-				auditProgress = null;
-				goalWidgetComponent?.invalidate();
 				pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
 				turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 				resetGetGoalNudgeState(state.goal?.id);
@@ -3041,10 +3235,10 @@ ${objective}` : objective,
 						details: goalDetails(state.goal),
 					};
 				}
-				// Auditor disabled and confirmed — skip audit.
-				// Defer archival: set goal complete in-memory + write active file WITHOUT
-				// archiving. Archival happens at turn_end so the agent has a chance to
-				// recognise the skipped audit before the goal is archived.
+				// Auditor disabled and confirmed — skip audit. Completion messaging and
+				// its ledger event must follow the final external gate and completion CAS.
+				const externalRejection = await commitCompletion();
+				if (externalRejection) return externalRejection;
 				pi.sendMessage<GoalAuditEventDetails>({
 					customType: GOAL_AUDIT_ENTRY,
 					content: `Goal completed — auditor disabled in settings.`,
@@ -3064,10 +3258,6 @@ ${objective}` : objective,
 				} catch {
 					// Ledger append failure should not block completion
 				}
-				// Set goal complete in memory (defer archival to turn_end).
-				markGoalCompleteAfterAccounting(ctx, auditTarget);
-				auditProgress = null;
-				goalWidgetComponent?.invalidate();
 				pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
 				turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 				resetGetGoalNudgeState(state.goal?.id);
@@ -3100,6 +3290,7 @@ ${objective}` : objective,
 				display: true,
 				details: { phase: "started", goalId: auditTarget.id, auditor: auditorLabel },
 			}, { triggerTurn: true });
+			assertWorkflowCompletionOpen(ctx, completionSessionGeneration, completionSignal);
 			// Append ledger: audit started
 			try {
 				appendGoalEvent(ctx, {
@@ -3135,6 +3326,9 @@ ${objective}` : objective,
 			// Create a dedicated AbortController for the audit so it can be interrupted via Escape
 			auditAbortController?.abort(); // Clean up any stale controller
 			auditAbortController = new AbortController();
+			const auditSignal = completionSignal
+				? AbortSignal.any([auditAbortController.signal, completionSignal])
+				: auditAbortController.signal;
 
 			const auditor = await runGoalCompletionAuditor({
 				ctx,
@@ -3143,10 +3337,16 @@ ${objective}` : objective,
 				detailedSummary: detailedSummary(auditTarget),
 				verificationSummary: params.verificationSummary,
 				settings: loadGoalSettings(ctx.cwd),
-				signal: auditAbortController.signal,
+				signal: auditSignal,
 				onProgress: (progress) => {
+					// The auditor reports `done` before the additive external gates and
+					// exact completion CAS run. Never expose that as the widget's success
+					// checkmark; keep it in a non-success finalizing state until commit.
+					const safeProgress = progress.phase === "done"
+						? { ...progress, phase: "producing_report" as const, label: "Finalizing audit verdict" }
+						: progress;
 					auditProgress = {
-						...progress,
+						...safeProgress,
 						elapsedMs: Date.now() - auditStartedAt,
 					};
 					goalWidgetComponent?.invalidate();
@@ -3156,6 +3356,7 @@ ${objective}` : objective,
 			auditAbortController = null;
 			// Clear auditor progress display
 			stopAuditAnimation();
+			assertWorkflowCompletionOpen(ctx, completionSessionGeneration, completionSignal);
 
 			// If the audit was aborted by the user (Esc), show a TUI dialog letting
 			// the user choose: mark complete without audit, or continue working.
@@ -3167,9 +3368,12 @@ ${objective}` : objective,
 				showingEscapeDialog = true;
 				const userChoice: EscapeDialogResult = await showEscapeDialog(ctx, auditTarget.objective);
 				showingEscapeDialog = false;
+				assertWorkflowCompletionOpen(ctx, completionSessionGeneration, completionSignal);
 
 				if (userChoice === "complete_without_audit") {
 					// ── Mark complete without audit ────────────────────────────
+					const externalRejection = await commitCompletion();
+					if (externalRejection) return externalRejection;
 					pi.sendMessage<GoalAuditEventDetails>({
 						customType: GOAL_AUDIT_ENTRY,
 						content: `Goal completed — user bypassed audit via Escape.`,
@@ -3189,8 +3393,6 @@ ${objective}` : objective,
 					} catch {
 						// Ledger append failure should not block completion
 					}
-					// Set goal complete in memory (defer archival to turn_end).
-					markGoalCompleteAfterAccounting(ctx, auditTarget);
 					pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
 					turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 					resetGetGoalNudgeState(state.goal?.id);
@@ -3218,31 +3420,33 @@ ${objective}` : objective,
 				}
 			}
 
-			// Show final audit output briefly before clearing
+			// Keep an approved audit visibly pending until external gates and the
+			// exact final CAS succeed. `done` renders as an audit-complete checkmark,
+			// so publishing it before commitCompletion would be a false success state.
 			if (auditProgress && auditor.output) {
 				const outputLines = auditor.output.split("\n").slice(0, 8);
 				auditProgress = {
 					...auditProgress,
-					phase: "done",
+					phase: auditor.approved ? "producing_report" : "done",
+					label: auditor.approved ? "Waiting for external completion gates" : auditProgress.label,
 					recentOutput: outputLines,
 					elapsedMs: Date.now() - auditStartedAt,
 				};
 				goalWidgetComponent?.invalidate();
 			}
-			// Append ledger: audit result
-			const verdict = auditor.approved ? "approved" : auditor.error ? "error" : "disapproved" as const;
-			try {
-				appendGoalEvent(ctx, {
-					type: "audit_result",
-					goalId: auditTarget.id,
-					verdict,
-					report: auditor.output || "Auditor produced no output.",
-					at: nowIso(),
-				});
-			} catch {
-				// Ledger append failure should not block completion
-			}
 			if (!auditor.approved) {
+				const verdict = auditor.error ? "error" : "disapproved" as const;
+				try {
+					appendGoalEvent(ctx, {
+						type: "audit_result",
+						goalId: auditTarget.id,
+						verdict,
+						report: auditor.output || "Auditor produced no output.",
+						at: nowIso(),
+					});
+				} catch {
+					// Ledger append failure should not block completion
+				}
 				// Clear auditor progress to restore normal widget state
 				auditProgress = null;
 				goalWidgetComponent?.invalidate();
@@ -3272,18 +3476,28 @@ ${objective}` : objective,
 				"",
 				auditor.output || "Auditor approved completion.",
 			].filter((line): line is string => line !== undefined).join("\n");
+			// Account for any remaining elapsed time, then complete the exact
+			// semantically-audited goal revision. Do not publish approval until the
+			// external gates and final completion CAS have both succeeded.
+			const externalRejection = await commitCompletion();
+			if (externalRejection) return externalRejection;
 			pi.sendMessage<GoalAuditEventDetails>({
 				customType: GOAL_AUDIT_ENTRY,
 				content: approvalText,
 				display: true,
 				details: { phase: "approved", goalId: auditTarget.id, auditor: auditor.model },
 			});
-			// Account for any remaining elapsed time, then complete the exact
-			// semantically-audited goal revision. Archival remains deferred to
-			// turn_end so the agent can see the approval first.
-			markGoalCompleteAfterAccounting(ctx, auditTarget);
-			auditProgress = null;
-			goalWidgetComponent?.invalidate();
+			try {
+				appendGoalEvent(ctx, {
+					type: "audit_result",
+					goalId: auditTarget.id,
+					verdict: "approved",
+					report: auditor.output || "Auditor approved completion.",
+					at: nowIso(),
+				});
+			} catch {
+				// Ledger append failure should not block completion
+			}
 			pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
 			turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 			resetGetGoalNudgeState(state.goal?.id);
@@ -3350,6 +3564,7 @@ ${objective}` : objective,
 			const next = buildPausedByAgentGoal(state.goal, { reason, suggestedAction: suggested, updatedAt: nowIso() });
 			setGoal(next, ctx);
 			resetGetGoalNudgeState(next.id);
+			emitWorkflowLifecycle(GOAL_WORKFLOW_LIFECYCLE_PAUSED, ctx, next.id, "agent");
 			// C9 fix: mark turn-stopped so subsequent in-turn tool calls are blocked.
 			// This is the schema-level closure of "agent kept writing files after pause_goal".
 			turnStoppedFor = { goalId: state.goal.id, turnSeq };
@@ -3408,10 +3623,12 @@ ${objective}` : objective,
 			// Account for any remaining elapsed time before abandoning the run.
 			accountProgress(ctx);
 			state.goal = mergeGoalPromptFromDisk(ctx, state.goal);
+			const abortedSnapshot = workflowSnapshot(ctx);
 			state.goal = buildAbortedByAgentGoal(state.goal, { reason, updatedAt: nowIso() });
 			const archived = archiveCurrentGoal(ctx, "agent");
 			resetGetGoalNudgeState(abortedGoalId);
 			setGoal(null, ctx, true, "aborted");
+			emitWorkflowLifecycle(GOAL_WORKFLOW_LIFECYCLE_ABORTED, ctx, abortedGoalId, "agent", "aborted", abortedSnapshot);
 			turnStoppedFor = { goalId: abortedGoalId, turnSeq };
 
 			const archiveLine = archived?.archivedPath ? `\nArchive: ${archived.archivedPath}` : "";
@@ -4052,10 +4269,20 @@ promptGuidelines: [
 	});
 
 	pi.on("session_start", async (event, ctx) => {
+		workflowSessionAbortController?.abort();
+		workflowSessionGeneration++;
+		workflowSessionClosing = false;
+		workflowSessionAbortController = new AbortController();
+		completionGateIds.clear();
+		workflowCtx = ctx;
 		loadState(ctx);
 		loadPlanState(ctx);
 		syncGoalTools();
 		syncTerminalInputPause(ctx);
+		workflowEvents.emit(GOAL_WORKFLOW_HOST_READY, {
+			version: 1,
+			sessionGeneration: workflowSessionGeneration,
+		});
 		if (event.reason === "resume" && !state.goal && openGoals().length > 1 && ctx.hasUI) {
 			await focusGoalCommand(ctx);
 		}
@@ -4065,6 +4292,7 @@ promptGuidelines: [
 			const shouldResume = await ctx.ui.confirm("Resume paused goal?", `Goal: ${current.objective}`);
 			if (shouldResume) {
 				setGoal({ ...current, status: "active", autoContinue: true, stopReason: undefined, pauseReason: undefined, pauseSuggestedAction: undefined }, ctx);
+				emitWorkflowLifecycle(GOAL_WORKFLOW_LIFECYCLE_RESUMED, ctx, current.id, "user");
 			}
 		}
 		if (!activePlan) {
@@ -4254,6 +4482,12 @@ promptGuidelines: [
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
+		workflowSessionClosing = true;
+		workflowSessionAbortController?.abort();
+		workflowSessionAbortController = null;
+		auditAbortController?.abort();
+		workflowCtx = null;
+		completionGateIds.clear();
 		accountProgress(ctx);
 		if (activePlan) persistPlan(ctx);
 		clearContinuationTimer();

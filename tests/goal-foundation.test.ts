@@ -6,6 +6,12 @@ import test from "node:test";
 
 import goalExtension from "../extensions/goal.ts";
 import { createGoal } from "../extensions/goal-record.ts";
+import {
+	GOAL_WORKFLOW_COMPLETION_GATE_REGISTRATION,
+	GOAL_WORKFLOW_COMPLETION_GATE_REQUEST,
+	GOAL_WORKFLOW_COMPLETION_GATE_RESPONSE,
+	type GoalWorkflowCompletionGateRequest,
+} from "../extensions/goal-workflow-protocol.ts";
 import { createPlan, MAX_PLAN_LENGTH, revisePlan } from "../extensions/plan-record.ts";
 import { parseGoalFile, withGoalMutationLock, writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
 import { withPlanLock, writeActivePlanFile } from "../extensions/storage/plan-files.ts";
@@ -14,15 +20,27 @@ function harness(
 	cwd = mkdtempSync(path.join(tmpdir(), "pi-goal-foundation-")),
 	hasUI = false,
 	confirmationAnswers: boolean[] = [],
-	onSendMessage?: () => void,
 ) {
 	const tools = new Map<string, any>();
 	const commands = new Map<string, any>();
 	const handlers = new Map<string, Function[]>();
 	const entries: unknown[] = [];
 	const confirmations: string[] = [];
+	const eventHandlers = new Map<string, Set<(value: unknown) => void>>();
+	const events = {
+		on(channel: string, handler: (value: unknown) => void) {
+			const listeners = eventHandlers.get(channel) ?? new Set();
+			listeners.add(handler);
+			eventHandlers.set(channel, listeners);
+			return () => listeners.delete(handler);
+		},
+		emit(channel: string, value: unknown) {
+			for (const handler of [...(eventHandlers.get(channel) ?? [])]) handler(value);
+		},
+	};
 	let activeTools: string[] = [];
 	const pi = {
+		events,
 		registerTool(def: any) { tools.set(def.name, def); },
 		registerCommand(name: string, def: any) { commands.set(name, def); },
 		registerMessageRenderer() {},
@@ -30,7 +48,7 @@ function harness(
 		appendEntry(customType: string, data: unknown) { entries.push({ type: "custom", customType, data }); },
 		getActiveTools() { return activeTools; },
 		setActiveTools(value: string[]) { activeTools = value; },
-		sendMessage() { onSendMessage?.(); }, sendUserMessage() {},
+		sendMessage() {}, sendUserMessage() {},
 	};
 	const ctx = {
 		cwd, hasUI, mode: hasUI ? "tui" : "rpc",
@@ -39,7 +57,7 @@ function harness(
 		getSystemPrompt: () => "BASE", isIdle: () => true, hasPendingMessages: () => false, abort() {},
 	};
 	goalExtension(pi as any);
-	return { cwd, tools, commands, handlers, confirmations, ctx: ctx as any };
+	return { cwd, tools, commands, handlers, confirmations, events, ctx: ctx as any };
 }
 
 async function execute(h: ReturnType<typeof harness>, name: string, params: Record<string, unknown>) {
@@ -310,30 +328,32 @@ test("completion uses the post-accounting revision instead of self-conflicting w
 
 test("completion rejects a semantic goal change made after its target revision was captured", async () => {
 	const cwd = mkdtempSync(path.join(tmpdir(), "pi-goal-completion-race-"));
-	let mutateOnNextMessage = false;
-	const h = harness(cwd, false, [], () => {
-		if (!mutateOnNextMessage) return;
-		mutateOnNextMessage = false;
-		const latest = activeGoal(cwd);
-		assert.ok(latest);
-		writeActiveGoalFile({ cwd }, {
-			...latest,
-			checkpoint: { summary: "New concurrent requirement", nextAction: "Verify the new state", updatedAt: new Date().toISOString() },
-		});
-	});
+	const h = harness(cwd);
 	try {
 		await execute(h, "create_goal", { objective: "Do not complete stale work" });
 		const current = activeGoal(h.cwd);
 		assert.ok(current);
 		writeActiveGoalFile({ cwd: h.cwd }, { ...current, skipAuditor: true });
 		await startSession(h);
-		mutateOnNextMessage = true;
+		h.events.emit(GOAL_WORKFLOW_COMPLETION_GATE_REGISTRATION, { version: 1, gateId: "mutator", action: "register" });
+		h.events.on(GOAL_WORKFLOW_COMPLETION_GATE_REQUEST, (value) => {
+			const request = value as GoalWorkflowCompletionGateRequest;
+			const latest = activeGoal(cwd);
+			assert.ok(latest);
+			writeActiveGoalFile({ cwd }, {
+				...latest,
+				checkpoint: { summary: "New concurrent requirement", nextAction: "Verify the new state", updatedAt: new Date().toISOString() },
+			});
+			h.events.emit(GOAL_WORKFLOW_COMPLETION_GATE_RESPONSE, {
+				version: 1, requestId: request.requestId, gateId: request.gateId, approved: true,
+			});
+		});
 
 		await assert.rejects(execute(h, "complete_goal", {
 			status: "complete",
 			completionSummary: "Stale completion attempt",
 			verificationSummary: "Only the prior revision was checked.",
-		}), /goal changed while completion was being verified/i);
+		}), /goal changed after external completion approval/i);
 		assert.equal(activeGoal(h.cwd)?.status, "active");
 	} finally {
 		rmSync(h.cwd, { recursive: true, force: true });

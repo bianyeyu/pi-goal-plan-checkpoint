@@ -60,6 +60,25 @@ export function isSafeArchivedPlanPath(ctx: PlanFileContext, relPath: string | u
 	return Boolean(isSafeRelativeUnder(ctx, ARCHIVED_PLANS_DIR, relPath) && /^plan_.*\.md$/.test(path.posix.basename(normalizeRelPath(relPath!))));
 }
 
+/** Validate an existing archived Plan without following symlinks in its workspace-relative path. */
+export function isSafeExistingArchivedPlanPath(ctx: PlanFileContext, relPath: string | undefined): relPath is string {
+	if (!isSafeArchivedPlanPath(ctx, relPath)) return false;
+	let current = path.resolve(ctx.cwd);
+	for (const segment of normalizeRelPath(relPath).split("/")) {
+		current = path.join(current, segment);
+		try {
+			if (fs.lstatSync(current).isSymbolicLink()) return false;
+		} catch {
+			return false;
+		}
+	}
+	try {
+		return fs.lstatSync(current).isFile();
+	} catch {
+		return false;
+	}
+}
+
 function resolvePlanPath(ctx: PlanFileContext, rootRel: string, relPath: string): string {
 	const root = path.resolve(ctx.cwd, rootRel);
 	const absolute = path.resolve(ctx.cwd, normalizeRelPath(relPath));

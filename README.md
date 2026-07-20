@@ -20,6 +20,7 @@ The extension is designed around one rule: **the user owns intent**. An explicit
 - **Immutable objective** — The agent cannot silently change your goal. Objective updates require a `/goal-tweak` drafting flow with explicit user confirmation.
 - **Built-in questionnaire tools** — During drafting, agents can ask structured questions through `goal_question` and `goal_questionnaire` without depending on external packages.
 - **Disk-backed state** — Active and archived goals persist in `.pi/goals/`. Goal state survives session compaction, workspace switches, and context churn.
+- **Optional workflow bridge** — Trusted extensions can coordinate snapshots, CAS checkpoints, lifecycle state, and additive completion gates through Pi's shared event bus. See [the versioned protocol and safety boundaries](docs/workflow-bridge.md).
 - **Configurable settings** — Tune the auditor model, disable the task system or contracts, and set subtask depth through `/goal-settings` or `.pi/pi-goal-x-settings.json`.
 
 > **Fork of [tmonk/pi-goal-x](https://github.com/tmonk/pi-goal-x)**, itself derived from [capyup/pi-goal](https://github.com/capyup/pi-goal). This fork adds immediate natural-language Goal creation, prompt-guided Plan Mode, approved Plan → Goal + Tasks conversion, bounded durable checkpoints, crash-consistent conversion recovery, and additional concurrency/lifecycle hardening while preserving the upstream task, contract, auditor, and Sisyphus features.
