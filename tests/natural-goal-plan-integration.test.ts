@@ -7,10 +7,10 @@ import test from "node:test";
 import goalExtension from "../extensions/goal.ts";
 import { createGoal } from "../extensions/goal-record.ts";
 import { createPlan } from "../extensions/plan-record.ts";
-import { parseGoalFile, writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
+import { goalsDirectoryForContext, parseGoalFile, readActiveGoalPool, writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
 import { writeActivePlanFile } from "../extensions/storage/plan-files.ts";
 
-function harness(sharedCwd?: string) {
+function harness(sharedCwd?: string, sessionId = "test-session") {
 	const cwd = sharedCwd ?? mkdtempSync(path.join(tmpdir(), "pi-goal-natural-"));
 	const ownsCwd = sharedCwd === undefined;
 	const tools = new Map<string, any>();
@@ -55,7 +55,7 @@ function harness(sharedCwd?: string) {
 			getBranch: () => entries,
 			getEntries: () => entries,
 			getCwd: () => cwd,
-			getSessionId: () => "test-session",
+			getSessionId: () => sessionId,
 		},
 		getSystemPrompt: () => "BASE",
 		isIdle: () => true,
@@ -65,7 +65,7 @@ function harness(sharedCwd?: string) {
 
 	goalExtension(pi as any);
 	return {
-		cwd, tools, commands, handlers, confirmations, sentMessages,
+		cwd, tools, commands, handlers, confirmations, sentMessages, entries,
 		get activeTools() { return activeTools; },
 		ctx: ctx as any,
 		cleanup() { if (ownsCwd) rmSync(cwd, { recursive: true, force: true }); },
@@ -74,6 +74,10 @@ function harness(sharedCwd?: string) {
 
 async function execute(tool: any, params: Record<string, unknown>, ctx: any) {
 	return tool.execute("call-1", params, undefined, undefined, ctx);
+}
+
+function sessionGoalsDir(ctx: { cwd: string; sessionManager?: { getSessionId?: () => string } }): string {
+	return path.join(ctx.cwd, goalsDirectoryForContext(ctx));
 }
 
 test("explicit natural-language create_goal writes goal and tasks without confirmation", async () => {
@@ -90,19 +94,49 @@ test("explicit natural-language create_goal writes goal and tasks without confir
 		}, h.ctx);
 		assert.equal(result.terminate, undefined, "direct creation should continue into execution");
 		assert.deepEqual(h.confirmations, []);
-		const files = readdirSync(path.join(h.cwd, ".pi/goals")).filter((name) => name.startsWith("active_goal_"));
+		const goalsDir = sessionGoalsDir(h.ctx);
+		const files = readdirSync(goalsDir).filter((name) => name.startsWith("active_goal_"));
 		assert.equal(files.length, 1);
-		const parsed = parseGoalFile(path.join(h.cwd, ".pi/goals", files[0]!));
+		const parsed = parseGoalFile(path.join(goalsDir, files[0]!));
 		assert.equal(parsed?.objective, "Implement the durable planning workflow");
 		assert.equal(parsed?.taskList?.tasks.length, 2);
 
 		const checkpoint = h.tools.get("checkpoint_goal");
 		await execute(checkpoint, { summary: "Storage implemented and tested", nextAction: "Run the full suite" }, h.ctx);
-		const updated = parseGoalFile(path.join(h.cwd, ".pi/goals", files[0]!));
+		const updated = parseGoalFile(path.join(goalsDir, files[0]!));
 		assert.equal(updated?.checkpoint?.summary, "Storage implemented and tested");
 		assert.equal(updated?.checkpoint?.nextAction, "Run the full suite");
 	} finally {
 		h.cleanup();
+	}
+});
+
+test("startup migrates only transcript-owned legacy goals and leaves a blank same-cwd session empty", async () => {
+	const cwd = mkdtempSync(path.join(tmpdir(), "pi-goal-session-owned-migration-"));
+	const owner = harness(cwd, "owner-session");
+	const blank = harness(cwd, "blank-session");
+	try {
+		const first = writeActiveGoalFile({ cwd }, createGoal({ objective: "Owner first", autoContinue: true, sisyphus: false }));
+		const second = writeActiveGoalFile({ cwd }, createGoal({ objective: "Owner second", autoContinue: true, sisyphus: false }));
+		owner.entries.push(
+			{ type: "custom", customType: "pi-goal-state", data: { version: 3, goal: first } },
+			{ type: "custom", customType: "pi-goal-focus", data: { version: 1, focusedGoalId: first.id, reason: "created" } },
+			{ type: "custom", customType: "pi-goal-state", data: { version: 3, goal: second } },
+			{ type: "custom", customType: "pi-goal-focus", data: { version: 1, focusedGoalId: second.id, reason: "created" } },
+			{ type: "custom", customType: "pi-goal-focus", data: { version: 1, focusedGoalId: first.id, reason: "selected" } },
+		);
+
+		await owner.handlers.get("session_start")?.[0]?.({ reason: "resume" }, owner.ctx);
+		await blank.handlers.get("session_start")?.[0]?.({ reason: "startup" }, blank.ctx);
+
+		assert.deepEqual([...readActiveGoalPool(owner.ctx).keys()].sort(), [first.id, second.id].sort());
+		assert.equal(readActiveGoalPool(blank.ctx).size, 0);
+		const ownerStatus = await execute(owner.tools.get("get_goal"), {}, owner.ctx);
+		assert.equal(ownerStatus.details.goal.id, first.id);
+		const blankStatus = await execute(blank.tools.get("get_goal"), {}, blank.ctx);
+		assert.match(blankStatus.content[0].text, /No goal is set/);
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
 	}
 });
 
@@ -146,8 +180,9 @@ test("Plan Mode stays prompt-guided, saves Markdown, and converts approved plan 
 		assert.deepEqual(h.confirmations, []);
 		assert.equal(readdirSync(path.join(h.cwd, ".pi/plans")).some((name) => name.startsWith("active_plan_")), false);
 		assert.equal(readdirSync(path.join(h.cwd, ".pi/plans/archived")).some((name) => name.startsWith("plan_")), true);
-		const goalFiles = readdirSync(path.join(h.cwd, ".pi/goals")).filter((name) => name.startsWith("active_goal_"));
-		const goal = parseGoalFile(path.join(h.cwd, ".pi/goals", goalFiles[0]!));
+		const goalsDir = sessionGoalsDir(h.ctx);
+		const goalFiles = readdirSync(goalsDir).filter((name) => name.startsWith("active_goal_"));
+		const goal = parseGoalFile(path.join(goalsDir, goalFiles[0]!));
 		assert.equal(goal?.objective, "Implement the approved auth plan");
 		assert.deepEqual(goal?.taskList?.tasks.map((task) => task.id), ["validation", "tests"]);
 	} finally {
@@ -176,15 +211,14 @@ test("session start finishes a crash-interrupted plan conversion without duplica
 		const plan = writeActivePlanFile({ cwd }, { ...createPlan("Recover conversion"), status: "awaiting_approval", plan: "1. Implement" });
 		const goal = createGoal({ objective: "Implement recovered plan", autoContinue: true, sisyphus: false });
 		goal.sourcePlanId = plan.id;
-		writeActiveGoalFile({ cwd }, goal);
-
 		const recovered = harness(cwd);
+		writeActiveGoalFile(recovered.ctx, goal);
 		const sessionStart = recovered.handlers.get("session_start")?.[0];
 		assert.ok(sessionStart);
 		await sessionStart({ reason: "resume" }, recovered.ctx);
 		assert.equal(readdirSync(path.join(cwd, ".pi/plans")).some((name) => name.startsWith("active_plan_")), false);
 		assert.equal(readdirSync(path.join(cwd, ".pi/plans/archived")).filter((name) => name.startsWith("plan_")).length, 1);
-		assert.equal(readdirSync(path.join(cwd, ".pi/goals")).filter((name) => name.startsWith("active_goal_")).length, 1);
+		assert.equal(readdirSync(sessionGoalsDir(recovered.ctx)).filter((name) => name.startsWith("active_goal_")).length, 1);
 		await new Promise((resolve) => setTimeout(resolve, 20));
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });

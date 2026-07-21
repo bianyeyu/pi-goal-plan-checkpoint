@@ -8,14 +8,14 @@ import test from "node:test";
 import goalExtension from "../extensions/goal.ts";
 import { readGoalLedger } from "../extensions/goal-ledger.ts";
 import { createGoal } from "../extensions/goal-record.ts";
-import { archiveGoalFile, writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
+import { archiveGoalFile, archivedGoalsDirectoryForContext, writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
 
 const require = createRequire(import.meta.url);
 const mutableFs = require("node:fs") as typeof import("node:fs");
 
 test("goal archival surfaces deletion failure and startup retries the completed active record", async () => {
 	const cwd = mkdtempSync(path.join(tmpdir(), "pi-goal-archive-failure-"));
-	const ctx = { cwd };
+	const ctx = { cwd, sessionManager: { getSessionId: () => "archive-recovery" } };
 	const active = writeActiveGoalFile(ctx, createGoal({ objective: "Archive safely", autoContinue: true, sisyphus: false }));
 	const goal = writeActiveGoalFile(ctx, { ...active, status: "complete", stopReason: "agent" });
 	const activeAbsolute = path.join(cwd, goal.activePath!);
@@ -33,7 +33,7 @@ test("goal archival surfaces deletion failure and startup retries the completed 
 
 		assert.throws(() => archiveGoalFile(ctx, goal), /simulated unlink failure/);
 		assert.equal(existsSync(activeAbsolute), true, "failed archival must leave the active record available for recovery");
-		assert.equal(readdirSync(path.join(cwd, ".pi/goals/archived")).filter((name) => name.startsWith("goal_")).length, 1);
+		assert.equal(readdirSync(path.join(cwd, archivedGoalsDirectoryForContext(ctx))).filter((name) => name.startsWith("goal_")).length, 1);
 	} finally {
 		mutableFs.unlinkSync = originalUnlink;
 		syncBuiltinESMExports();
@@ -60,7 +60,7 @@ test("goal archival surfaces deletion failure and startup retries the completed 
 		await handlers.get("session_start")?.[0]?.({ reason: "startup" }, extensionCtx as any);
 
 		assert.equal(existsSync(activeAbsolute), false, "startup recovery must finish deleting the completed active record");
-		assert.equal(readdirSync(path.join(cwd, ".pi/goals/archived")).filter((name) => name.startsWith("goal_")).length, 1,
+		assert.equal(readdirSync(path.join(cwd, archivedGoalsDirectoryForContext(ctx))).filter((name) => name.startsWith("goal_")).length, 1,
 			"retry should overwrite the deterministic archive path instead of creating duplicates");
 		assert.ok(readGoalLedger(ctx).events.some((event) => event.type === "goal_completed" && event.goalId === goal.id),
 			"recovery should append the completion ledger event");

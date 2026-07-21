@@ -13,7 +13,7 @@ import {
 	type GoalWorkflowCompletionGateRequest,
 } from "../extensions/goal-workflow-protocol.ts";
 import { createPlan, MAX_PLAN_LENGTH, revisePlan } from "../extensions/plan-record.ts";
-import { parseGoalFile, withGoalMutationLock, writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
+import { goalsDirectoryForContext, parseGoalFile, withGoalMutationLock, writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
 import { withPlanLock, writeActivePlanFile } from "../extensions/storage/plan-files.ts";
 
 function harness(
@@ -70,10 +70,11 @@ async function approve(h: ReturnType<typeof harness>, text = "Approved", source:
 	await h.handlers.get("input")?.[0]?.({ source, text }, h.ctx);
 }
 
-function activeGoal(cwd: string) {
-	const name = readdirSync(path.join(cwd, ".pi/goals")).find((item) => item.startsWith("active_goal_"));
+function activeGoal(ctx: { cwd: string; sessionManager?: { getSessionId?: () => string } }) {
+	const goalsDir = goalsDirectoryForContext(ctx);
+	const name = readdirSync(path.join(ctx.cwd, goalsDir)).find((item) => item.startsWith("active_goal_"));
 	assert.ok(name);
-	return parseGoalFile(path.join(cwd, ".pi/goals", name));
+	return parseGoalFile(path.join(ctx.cwd, goalsDir, name));
 }
 
 test("execute_plan fails closed immediately after save without user approval", async () => {
@@ -119,7 +120,7 @@ test("save_plan and initial tasks enforce bounds and save result is bounded", as
 		await assert.rejects(execute(h, "execute_plan", {}), /explicit approval.*headless/i);
 		await approve(h);
 		await execute(h, "execute_plan", {});
-		const goal = activeGoal(h.cwd);
+		const goal = activeGoal(h.ctx);
 		assert.ok((goal?.objective.length ?? Infinity) <= 2_000);
 		assert.equal(typeof goal?.sourcePlanId, "string");
 		assert.match(goal?.sourcePlanPath ?? "", /^\.pi\/plans\/archived\/plan_/);
@@ -135,7 +136,7 @@ test("concurrent checkpoint sessions reconcile under per-goal CAS without clobbe
 		await startSession(second);
 		await execute(first, "checkpoint_goal", { summary: "First boundary", nextAction: "First next" });
 		await execute(second, "checkpoint_goal", { summary: "Second boundary", nextAction: "Second next" });
-		const goal = activeGoal(cwd);
+		const goal = activeGoal(first.ctx);
 		assert.equal(goal?.objective, "Preserve this objective");
 		assert.equal(goal?.checkpoint?.summary, "Second boundary");
 		assert.ok((goal?.revision ?? 0) >= 3);
@@ -147,19 +148,19 @@ test("checkpoint and task mutation contend on the same per-goal lock", async () 
 	const h = harness();
 	try {
 		await execute(h, "create_goal", { objective: "Shared lock", tasks: [{ id: "one", title: "One" }] });
-		const goal = activeGoal(h.cwd)!;
+		const goal = activeGoal(h.ctx)!;
 		let taskAttempt!: Promise<unknown>;
-		withGoalMutationLock({ cwd: h.cwd }, goal.id, () => {
+		withGoalMutationLock(h.ctx, goal.id, () => {
 			taskAttempt = execute(h, "complete_task", { taskId: "one", evidence: "done" });
 		});
-		await assert.rejects(taskAttempt, /Another pi-goal session is updating goal/);
+		await assert.rejects(taskAttempt, /Another pi-goal process or branch is updating goal/);
 		let checkpointAttempt!: Promise<unknown>;
-		withGoalMutationLock({ cwd: h.cwd }, goal.id, () => {
+		withGoalMutationLock(h.ctx, goal.id, () => {
 			checkpointAttempt = execute(h, "checkpoint_goal", { summary: "Blocked checkpoint", nextAction: "Retry" });
 		});
-		await assert.rejects(checkpointAttempt, /Another pi-goal session is updating goal/);
+		await assert.rejects(checkpointAttempt, /Another pi-goal process or branch is updating goal/);
 		await execute(h, "checkpoint_goal", { summary: "Safe checkpoint", nextAction: "Complete one" });
-		const updated = activeGoal(h.cwd);
+		const updated = activeGoal(h.ctx);
 		assert.equal(updated?.taskList?.tasks[0]?.status, "pending");
 		assert.equal(updated?.checkpoint?.summary, "Safe checkpoint");
 	} finally { rmSync(h.cwd, { recursive: true, force: true }); }
@@ -271,7 +272,7 @@ test("an actual legacy v1 plan file can be saved, approved, and executed", async
 		assert.equal(saved.details.revision, 2);
 		await approve(h, "I approve this plan", "rpc");
 		await execute(h, "execute_plan", {});
-		assert.equal(activeGoal(h.cwd)?.sourcePlanRevision, 2);
+		assert.equal(activeGoal(h.ctx)?.sourcePlanRevision, 2);
 	} finally { rmSync(h.cwd, { recursive: true, force: true }); }
 });
 
@@ -283,17 +284,18 @@ test("recovery keeps a newer same-id plan active and conversion does not dedupli
 		oldGoal.sourcePlanId = base.id;
 		oldGoal.sourcePlanRevision = base.revision;
 		oldGoal.sourcePlanContentHash = base.contentHash;
-		writeActiveGoalFile({ cwd }, oldGoal);
+		const h = harness(cwd);
+		writeActiveGoalFile(h.ctx, oldGoal);
 		const newer = revisePlan(base, { status: "awaiting_approval", plan: "Newer approved revision" });
 		writeActivePlanFile({ cwd }, newer);
 
-		const h = harness(cwd);
 		await startSession(h);
 		await approve(h, "I approve the plan", "rpc");
 		await execute(h, "execute_plan", { objective: "New converted revision" });
-		const goals = readdirSync(path.join(cwd, ".pi/goals")).filter((name) => name.startsWith("active_goal_"));
+		const goalsDir = goalsDirectoryForContext(h.ctx);
+		const goals = readdirSync(path.join(cwd, goalsDir)).filter((name) => name.startsWith("active_goal_"));
 		assert.equal(goals.length, 2, "mismatched old conversion must not suppress the new goal");
-		const parsed = goals.map((name) => parseGoalFile(path.join(cwd, ".pi/goals", name))).filter(Boolean);
+		const parsed = goals.map((name) => parseGoalFile(path.join(cwd, goalsDir, name))).filter(Boolean);
 		assert.ok(parsed.some((goal) => goal?.sourcePlanRevision === newer.revision && goal.sourcePlanContentHash === newer.contentHash));
 		assert.equal(readdirSync(path.join(cwd, ".pi/plans")).some((name) => name.startsWith("active_plan_")), false);
 	} finally { rmSync(cwd, { recursive: true, force: true }); }
@@ -304,9 +306,9 @@ test("completion uses the post-accounting revision instead of self-conflicting w
 	const realDateNow = Date.now;
 	try {
 		await execute(h, "create_goal", { objective: "Finish after accounting" });
-		const current = activeGoal(h.cwd);
+		const current = activeGoal(h.ctx);
 		assert.ok(current);
-		writeActiveGoalFile({ cwd: h.cwd }, { ...current, skipAuditor: true });
+		writeActiveGoalFile(h.ctx, { ...current, skipAuditor: true });
 		await startSession(h);
 		const accountingStart = realDateNow();
 		Date.now = () => accountingStart + 2_500;
@@ -317,7 +319,7 @@ test("completion uses the post-accounting revision instead of self-conflicting w
 			verificationSummary: "Checked the objective and its concrete result.",
 		});
 		assert.match(result.content[0].text, /Goal complete\./);
-		const completed = activeGoal(h.cwd);
+		const completed = activeGoal(h.ctx);
 		assert.equal(completed?.status, "complete");
 		assert.ok((completed?.usage.activeSeconds ?? 0) >= 2);
 	} finally {
@@ -331,16 +333,16 @@ test("completion rejects a semantic goal change made after its target revision w
 	const h = harness(cwd);
 	try {
 		await execute(h, "create_goal", { objective: "Do not complete stale work" });
-		const current = activeGoal(h.cwd);
+		const current = activeGoal(h.ctx);
 		assert.ok(current);
-		writeActiveGoalFile({ cwd: h.cwd }, { ...current, skipAuditor: true });
+		writeActiveGoalFile(h.ctx, { ...current, skipAuditor: true });
 		await startSession(h);
 		h.events.emit(GOAL_WORKFLOW_COMPLETION_GATE_REGISTRATION, { version: 1, gateId: "mutator", action: "register" });
 		h.events.on(GOAL_WORKFLOW_COMPLETION_GATE_REQUEST, (value) => {
 			const request = value as GoalWorkflowCompletionGateRequest;
-			const latest = activeGoal(cwd);
+			const latest = activeGoal(h.ctx);
 			assert.ok(latest);
-			writeActiveGoalFile({ cwd }, {
+			writeActiveGoalFile(h.ctx, {
 				...latest,
 				checkpoint: { summary: "New concurrent requirement", nextAction: "Verify the new state", updatedAt: new Date().toISOString() },
 			});
@@ -354,7 +356,7 @@ test("completion rejects a semantic goal change made after its target revision w
 			completionSummary: "Stale completion attempt",
 			verificationSummary: "Only the prior revision was checked.",
 		}), /goal changed after external completion approval/i);
-		assert.equal(activeGoal(h.cwd)?.status, "active");
+		assert.equal(activeGoal(h.ctx)?.status, "active");
 	} finally {
 		rmSync(h.cwd, { recursive: true, force: true });
 	}

@@ -92,6 +92,7 @@ import {
 	ensureDirectory,
 	GOALS_DIR,
 	mergeGoalPromptFromDisk,
+	migrateActiveGoalIntoSession,
 	readActiveGoalPool,
 	readCompletedActiveGoalFiles,
 	safeUnlinkGoalFile,
@@ -1090,7 +1091,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
 	 *   ◆ Sisyphus  [▰▰▰▱▱] 3/5
 	 *   ├─ ⟡ extract validator … wire it … update tests.
 	 *   ├─ Status: sisyphus running · auto-continue · 14m 21s · 24.3k tokens
-	 *   └─ .pi/goals/active_goal_xxx.md
+	 *   └─ .pi/goals/sessions/<session-id>/active_goal_xxx.md
 	 *
 	 * Layout (paused with blocker):
 	 *   ⊘ Goal paused
@@ -1204,21 +1205,37 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		let focusEntry: GoalFocusEntry | null = null;
 		let legacyGoal: GoalRecord | null = null;
 		let legacyStateSeen = false;
+		const transcriptGoalIds = new Set<string>();
+		const transcriptGoalsById = new Map<string, GoalRecord>();
 		const entries = ctx.sessionManager.getBranch();
 		for (let i = entries.length - 1; i >= 0; i--) {
 			const entry = entries[i] as { type?: string; customType?: string; data?: unknown };
 			if (entry.type !== "custom") continue;
-			if (!focusEntry && entry.customType === FOCUS_ENTRY) {
-				focusEntry = normalizeGoalFocusEntry(entry.data);
+			if (entry.customType === FOCUS_ENTRY) {
+				const normalizedFocus = normalizeGoalFocusEntry(entry.data);
+				if (!focusEntry) focusEntry = normalizedFocus;
+				if (normalizedFocus?.focusedGoalId) transcriptGoalIds.add(normalizedFocus.focusedGoalId);
 			}
-			if (!legacyStateSeen && entry.customType === STATE_ENTRY) {
-				legacyGoal = normalizeGoalRecord(asRecord(entry.data)?.goal);
-				legacyStateSeen = true;
+			if (entry.customType === STATE_ENTRY) {
+				const entryGoal = normalizeGoalRecord(asRecord(entry.data)?.goal);
+				if (!legacyStateSeen) {
+					legacyGoal = entryGoal;
+					legacyStateSeen = true;
+				}
+				if (entryGoal) {
+					transcriptGoalIds.add(entryGoal.id);
+					if (!transcriptGoalsById.has(entryGoal.id)) transcriptGoalsById.set(entryGoal.id, entryGoal);
+				}
 			}
-			if (focusEntry && legacyStateSeen) break;
+		}
+		for (const goalId of transcriptGoalIds) {
+			if (goalsById.has(goalId)) continue;
+			const migrated = migrateActiveGoalIntoSession(ctx, goalId, transcriptGoalsById.get(goalId));
+			if (migrated) goalsById.set(migrated.id, migrated);
 		}
 		if (legacyGoal && legacyGoal.status !== "complete") {
-			legacyGoal = sanitizeGoalPaths(ctx, mergeGoalPromptFromDisk(ctx, legacyGoal));
+			legacyGoal = goalsById.get(legacyGoal.id)
+				?? sanitizeGoalPaths(ctx, mergeGoalPromptFromDisk(ctx, legacyGoal));
 		}
 		focusedGoalId = resolveSessionFocus({ pool: goalsById, focusEntry, legacyGoal });
 		if (!focusEntry && focusedGoalId) {

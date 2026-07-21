@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { normalizeRelPath, nowIso, safeIdPart, type GoalRecord } from "./goal-record.ts";
+import { ensureDirectory, goalsDirectoryForContext, type GoalFileContext } from "./storage/goal-files.ts";
 
 export const GOAL_LEDGER_FILE = ".pi/goals/goal_events.jsonl";
 
@@ -21,9 +22,7 @@ export type GoalLedgerEvent =
   | { type: "task_complete"; goalId: string; taskId: string; evidence?: string; at: string }
   | { type: "task_skipped"; goalId: string; taskId: string; reason: string; at: string };
 
-export interface GoalLedgerContext {
-  cwd: string;
-}
+export interface GoalLedgerContext extends GoalFileContext {}
 
 export interface GoalLedgerReadResult {
   events: GoalLedgerEvent[];
@@ -55,13 +54,12 @@ function safeGoalId(value: string): string {
 }
 
 export function goalLedgerPath(ctx: GoalLedgerContext): string {
-  return path.resolve(ctx.cwd, normalizeRelPath(GOAL_LEDGER_FILE));
+  return path.resolve(ctx.cwd, normalizeRelPath(`${goalsDirectoryForContext(ctx)}/goal_events.jsonl`));
 }
 
 export function appendGoalEvent(ctx: GoalLedgerContext, event: GoalLedgerEvent): void {
+  ensureDirectory(ctx, goalsDirectoryForContext(ctx));
   const filePath = goalLedgerPath(ctx);
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
 
   const line = JSON.stringify(event) + "\n";
   const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;

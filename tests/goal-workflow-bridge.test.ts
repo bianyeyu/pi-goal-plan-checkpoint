@@ -30,7 +30,7 @@ import {
 } from "../extensions/goal-workflow-protocol.ts";
 import { createPlan, revisePlan } from "../extensions/plan-record.ts";
 import { readGoalLedger } from "../extensions/goal-ledger.ts";
-import { parseGoalFile, writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
+import { goalsDirectoryForContext, parseGoalFile, writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
 import { archivePlanFile, writeActivePlanFile } from "../extensions/storage/plan-files.ts";
 
 class TestEvents {
@@ -98,11 +98,11 @@ function harness() {
 }
 
 function seedGoal(h: ReturnType<typeof harness>, changes: Record<string, unknown> = {}) {
-	return writeActiveGoalFile({ cwd: h.cwd }, { ...createGoal({ objective: "Bridge goal", autoContinue: true, sisyphus: false }), skipAuditor: true, ...changes });
+	return writeActiveGoalFile(h.ctx, { ...createGoal({ objective: "Bridge goal", autoContinue: true, sisyphus: false }), skipAuditor: true, ...changes });
 }
 
-function activeGoal(cwd: string) {
-	const goals = path.join(cwd, ".pi/goals");
+function activeGoal(ctx: { cwd: string; sessionManager?: { getSessionId?: () => string } }) {
+	const goals = path.join(ctx.cwd, goalsDirectoryForContext(ctx));
 	const name = readdirSync(goals).find((item) => item.startsWith("active_goal_"));
 	return name ? parseGoalFile(path.join(goals, name)) : null;
 }
@@ -192,7 +192,7 @@ test("event checkpoint requires exact CAS fingerprint and responds asynchronousl
 		assert.equal(response.ok, true);
 		assert.equal(response.snapshot.checkpoint.summary, "Phase verified");
 		assert.ok(response.snapshot.revision > goal.revision!);
-		assert.equal(activeGoal(h.cwd)?.checkpoint?.nextAction, "Run final check");
+		assert.equal(activeGoal(h.ctx)?.checkpoint?.nextAction, "Run final check");
 		assert.ok(h.entries.some((entry) => entry.customType === "pi-goal-state"));
 
 		const stale = await nextEvent(h.events, GOAL_WORKFLOW_CHECKPOINT_RESPONSE, () => h.events.emit(GOAL_WORKFLOW_CHECKPOINT_REQUEST, {
@@ -218,7 +218,7 @@ test("checkpoint reports the committed snapshot when appendEntry notification fa
 		}));
 		assert.equal(response.ok, true);
 		assert.equal(response.snapshot.checkpoint.summary, "Durably committed");
-		assert.equal(activeGoal(h.cwd)?.checkpoint?.summary, "Durably committed");
+		assert.equal(activeGoal(h.ctx)?.checkpoint?.summary, "Durably committed");
 	} finally { h.cleanup(); }
 });
 
@@ -384,14 +384,14 @@ test("complete_goal schema and runtime enforce summary bounds", async () => {
 			verificationSummary: "verified",
 			completionSummary: "c".repeat(MAX_WORKFLOW_COMPLETION_SUMMARY_LENGTH + 1),
 		}), /completionSummary.*must not exceed/i);
-		assert.equal(activeGoal(h.cwd)?.status, "active");
+		assert.equal(activeGoal(h.ctx)?.status, "active");
 		const boundary = await h.execute("complete_goal", {
 			status: "complete",
 			verificationSummary: "v".repeat(MAX_WORKFLOW_VERIFICATION_SUMMARY_LENGTH),
 			completionSummary: "c".repeat(MAX_WORKFLOW_COMPLETION_SUMMARY_LENGTH),
 		});
 		assert.match(boundary.content[0].text, /Goal complete\./);
-		assert.equal(activeGoal(h.cwd)?.status, "complete");
+		assert.equal(activeGoal(h.ctx)?.status, "complete");
 	} finally { h.cleanup(); }
 });
 
@@ -447,7 +447,7 @@ test("registered completion gate is additional to complete_goal and no registrat
 			const result = await h.execute("complete_goal", { status: "complete", completionSummary: "Done", verificationSummary: "Tests passed" });
 			if (mode === "reject") {
 				assert.match(result.content[0].text, /external completion gate.*bound run incomplete/is);
-				assert.equal(activeGoal(h.cwd)?.status, "active");
+				assert.equal(activeGoal(h.ctx)?.status, "active");
 				assert.equal(h.messages.some((message) => /goal completed|approve this completion claim/i.test(String(message?.content))), false);
 				const successEvents = readGoalLedger({ cwd: h.cwd }).events.filter((event) =>
 					event.type === "goal_completed"
@@ -491,9 +491,9 @@ test("delayed gate approval cannot complete a concurrently mutated goal fingerpr
 		h.events.emit(GOAL_WORKFLOW_COMPLETION_GATE_REGISTRATION, { version: 1, gateId: "delayed", action: "register" });
 		h.events.on(GOAL_WORKFLOW_COMPLETION_GATE_REQUEST, (value) => {
 			const request = value as GoalWorkflowCompletionGateRequest;
-			const latest = activeGoal(h.cwd);
+			const latest = activeGoal(h.ctx);
 			assert.ok(latest);
-			writeActiveGoalFile({ cwd: h.cwd }, {
+			writeActiveGoalFile(h.ctx, {
 				...latest,
 				checkpoint: { summary: "Concurrent mutation", nextAction: "Re-verify", updatedAt: new Date().toISOString() },
 			});
@@ -504,7 +504,7 @@ test("delayed gate approval cannot complete a concurrently mutated goal fingerpr
 		await assert.rejects(h.execute("complete_goal", {
 			status: "complete", completionSummary: "Done", verificationSummary: "Tests passed",
 		}), /changed after external completion approval/i);
-		assert.equal(activeGoal(h.cwd)?.status, "active");
+		assert.equal(activeGoal(h.ctx)?.status, "active");
 		assert.equal(h.messages.some((message) => /goal completed|approve this completion claim/i.test(String(message?.content))), false);
 		assert.equal(readGoalLedger({ cwd: h.cwd }).events.some((event) => event.type === "goal_completed" || (event.type === "audit_result" && event.verdict === "approved")), false);
 	} finally { h.cleanup(); }
@@ -527,7 +527,7 @@ test("tool abort and session shutdown cancel pending gates without completing", 
 			if (mode === "tool") controller.abort();
 			else await h.shutdown();
 			await assert.rejects(completion, (error: Error) => error.name === "AbortError");
-			assert.equal(activeGoal(h.cwd)?.status, "active");
+			assert.equal(activeGoal(h.ctx)?.status, "active");
 			assert.equal(h.events.handlerCount(GOAL_WORKFLOW_COMPLETION_GATE_RESPONSE), 0);
 		} finally { h.cleanup(); }
 	}

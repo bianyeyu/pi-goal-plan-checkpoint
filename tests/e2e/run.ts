@@ -124,7 +124,7 @@ function testFixture() {
 	mkdirSync(path.join(cwd, ".pi", "goals", "archived"), { recursive: true });
 	writeFileSync(path.join(cwd, ".pi", "pi-goal-x-settings.json"), JSON.stringify({ disabled: true }));
 	const goal = createGoal({ objective: "Subagent e2e: initial", autoContinue: true, sisyphus: false });
-	const written = writeActiveGoalFile({ cwd } as any, goal as GoalRecord);
+	const written = writeActiveGoalFile({ cwd, sessionManager: { getSessionId: () => "test" } }, goal as GoalRecord);
 	return { cwd, goal: goal as GoalRecord, written, cleanup: () => rmSync(cwd, { recursive: true, force: true }) };
 }
 
@@ -184,6 +184,24 @@ function forkFixture(instruction: string): {
 		activePath,
 		cleanup: () => rmSync(cwd, { recursive: true, force: true }),
 	};
+}
+
+function sessionGoalFiles(cwd: string, goalId: string): string[] {
+	const sessionsRoot = path.join(cwd, ".pi", "goals", "sessions");
+	const matches: string[] = [];
+	let sessionIds: string[] = [];
+	try { sessionIds = readdirSync(sessionsRoot); } catch { return matches; }
+	for (const sessionId of sessionIds) {
+		const sessionRoot = path.join(sessionsRoot, sessionId);
+		for (const directory of [sessionRoot, path.join(sessionRoot, "archived")]) {
+			let names: string[] = [];
+			try { names = readdirSync(directory); } catch { continue; }
+			for (const name of names) {
+				if (name.includes(goalId)) matches.push(path.join(directory, name));
+			}
+		}
+	}
+	return matches;
 }
 
 // ── Test Suite ───────────────────────────────────────────────────────────────
@@ -273,7 +291,7 @@ describe("Subagent E2E", () => {
 			const updateGoal = tools.find((t) => t.name === "complete_goal")!;
 			const result = await (updateGoal.execute as Function)(
 				"call-2",
-				{ status: "complete", completionSummary: "Subagent e2e completed.", confirmBypassAuditor: true },
+				{ status: "complete", completionSummary: "Subagent e2e completed.", verificationSummary: "Mock completion verified.", confirmBypassAuditor: true },
 				new AbortController().signal, undefined, mockCtx,
 			);
 			const text = result.content?.[0]?.text ?? "";
@@ -290,7 +308,7 @@ describe("Subagent E2E", () => {
 			// Create a goal with skipAuditor=true
 			const goal = createGoal({ objective: "Skip auditor test", autoContinue: true, sisyphus: false });
 			const goalWithSkip: GoalRecord = { ...goal, skipAuditor: true };
-			const written = writeActiveGoalFile({ cwd: f.cwd } as any, goalWithSkip);
+			const written = writeActiveGoalFile({ cwd: f.cwd, sessionManager: { getSessionId: () => "test" } }, goalWithSkip);
 			const mockCtx = createMockCtx(f.cwd, goalWithSkip, written);
 			mockCtx.cwd = f.cwd;
 			const ss = handlerMap.get("session_start")!;
@@ -299,7 +317,7 @@ describe("Subagent E2E", () => {
 			// No confirmBypassAuditor needed — skipAuditor triggers immediate skip
 			const result = await (updateGoal.execute as Function)(
 				"call-skip",
-				{ status: "complete", completionSummary: "Skipping auditor." },
+				{ status: "complete", completionSummary: "Skipping auditor.", verificationSummary: "Mock completion verified." },
 				new AbortController().signal, undefined, mockCtx,
 			);
 			const text = result.content?.[0]?.text ?? "";
@@ -318,13 +336,14 @@ describe("Subagent E2E", () => {
 			const updateGoal = tools.find((t) => t.name === "complete_goal")!;
 			await (updateGoal.execute as Function)(
 				"call-3",
-				{ status: "complete", completionSummary: "Subagent e2e archival.", confirmBypassAuditor: true },
+				{ status: "complete", completionSummary: "Subagent e2e archival.", verificationSummary: "Mock completion verified.", confirmBypassAuditor: true },
 				new AbortController().signal, undefined, mockCtx,
 			);
 			assert.ok(readFileSync(path.join(f.cwd, f.written.activePath!), "utf8"),
 				"goal file must still exist in active dir (deferred archival)");
-			assert.equal(readdirSync(path.join(f.cwd, ".pi", "goals", "archived")).length, 0,
-				"archived dir must be empty");
+			let archives: string[] = [];
+			try { archives = readdirSync(path.join(f.cwd, ".pi", "goals", "sessions", "test", "archived")); } catch {}
+			assert.equal(archives.length, 0, "archived dir must be empty");
 		} finally { f.cleanup(); }
 	});
 
@@ -379,20 +398,12 @@ describe("Subagent E2E", () => {
 					"result must show complete status");
 			});
 
-			// Filesystem verification: the goal file must exist on disk after the fork.
-			// The fork session may have archived it via turn_end, so check both
-			// active and archived directories.
-			const activeFile = path.join(f.cwd, f.activePath);
-			const archivedDir = path.join(f.cwd, ".pi", "goals", "archived");
-			let fileFound = false;
-			try { fileFound = readFileSync(activeFile, "utf8").length > 0; } catch {}
-			if (!fileFound) {
-				const archives = readdirSync(archivedDir).filter((n) => n.includes(f.goalId));
-				fileFound = archives.length > 0;
-			}
-			assert.ok(fileFound,
-				`goal file must exist on disk after fork (active or archived).\n` +
-				`Active: ${activeFile}\nArchived: ${readdirSync(archivedDir).length} files`);
+			// The fork must materialize the transcript-owned legacy fixture inside
+			// its own namespace. The retained root source does not count as proof.
+			const sessionFiles = sessionGoalFiles(f.cwd, f.goalId);
+			assert.ok(sessionFiles.length > 0,
+				`goal must exist in a session namespace after fork (active or archived).\n` +
+				`Legacy source: ${path.join(f.cwd, f.activePath)}`);
 		} finally { f.cleanup(); }
 	});
 

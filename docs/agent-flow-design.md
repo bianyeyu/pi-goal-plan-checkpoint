@@ -52,7 +52,7 @@
 
 ## 3. 主要状态容器
 
-`extensions/goal.ts` 里维护一个项目级 open goal pool 和一个 session-local focus：
+`extensions/goal.ts` 里维护当前 session 私有的 open goal pool 和 session/branch-local focus：
 
 ```ts
 let goalsById = new Map<string, GoalRecord>();
@@ -61,9 +61,10 @@ let focusedGoalId: string | null = null;
 
 含义：
 
-- `goalsById` 从 `.pi/goals/active_goal_*.md` 文件恢复。
+- `goalsById` 从 `.pi/goals/sessions/<session-id>/active_goal_*.md` 恢复。
 - `focusedGoalId` 从当前 session branch 的 `pi-goal-focus` entry 恢复。
 - focus 不写入 goal markdown，因此不同 pi session branch 可以 focus 不同目标。
+- 不同 session 即使 cwd 相同，也不会扫描、继承或修改对方的 goal pool。
 - `state.goal` 是 focused goal 的便捷 getter/setter。
 
 还有一些运行时瞬态状态：
@@ -83,11 +84,11 @@ let focusedGoalId: string | null = null;
 
 ### 4.1 Goal 文件
 
-open 和 archived goals 存在 `.pi/goals/` 下：
+open 和 archived goals 存在当前 session 的目录下：
 
 ```text
-.pi/goals/active_goal_<timestamp>_<id>.md
-.pi/goals/archived/goal_<timestamp>_<id>.md
+.pi/goals/sessions/<session-id>/active_goal_<timestamp>_<id>.md
+.pi/goals/sessions/<session-id>/archived/goal_<timestamp>_<id>.md
 ```
 
 每个 goal 文件包含：
@@ -103,7 +104,7 @@ open 和 archived goals 存在 `.pi/goals/` 下：
 runtime 还会把生命周期事件追加到：
 
 ```text
-.pi/goals/goal_events.jsonl
+.pi/goals/sessions/<session-id>/goal_events.jsonl
 ```
 
 常见事件包括：
@@ -138,7 +139,7 @@ ledger append 是 best-effort：写入失败不应该让用户的生命周期动
 | `/sisyphus <topic>` | 开始 Sisyphus 风格 intent discussion，重点拷问 ordered steps、done criteria 和 blockers。 |
 | `/goals-set <objective>` | 直接创建并启动 regular goal，不进入 draft discussion。 |
 | `/sisyphus-set <objective>` | 直接创建并启动 Sisyphus goal，不进入 draft discussion。 |
-| `/goal-list` | 列出 `.pi/goals/` 下所有 open goals。 |
+| `/goal-list` | 列出当前 session namespace 下所有 open goals。 |
 | `/goal-focus` | 让用户选择当前 session focus。 |
 | `/goal-status` / `/goal` | 显示 focused goal 状态和其他 open goals 提示。 |
 | `/goal-tweak <change>` | 修改 focused goal，但也要先走 tweak drafting。 |
@@ -186,7 +187,7 @@ interface GoalConfirmationIntent {
   -> Continue Chatting：继续 clarification，不创建 goal
 ```
 
-确认后，系统会把完整最终目标打印到 transcript，并写入 `.pi/goals/active_goal_*.md`。使用 `/goals-set` 或 `/sisyphus-set` 时没有确认对话，命令参数会直接写入 active goal 文件并成为当前 session focus。
+确认后，系统会把完整最终目标打印到 transcript，并写入 `.pi/goals/sessions/<session-id>/active_goal_*.md`。使用 `/goals-set` 或 `/sisyphus-set` 时没有确认对话，命令参数会直接写入 active goal 文件并成为当前 session focus。
 
 ## 7. Tool Surface 与 Runtime Gates
 
@@ -429,4 +430,4 @@ Final completion report
 - audit 的模型/session 是独立的，但可见 transcript 消息由 `pi-goal` 在 auditor 返回后桥接出来。
 - 多个 hard limits 已经改成 soft guidance，但 completion 和 post-stop safety 仍是 hard gate。
 - auto-continue 不按固定轮数停止；剩余刹车是用户 pause/abort、completion、post-stop gate 和 empty-turn guard。
-- 多个 open goals 是 durable project state；focus 是 human-owned session state。
+- 多个 open goals 是 durable session state；focus 是 human-owned session/branch state。

@@ -19,19 +19,38 @@ import {
 
 export const GOALS_DIR = ".pi/goals";
 export const ARCHIVED_GOALS_DIR = ".pi/goals/archived";
+export const SESSION_GOALS_DIR = ".pi/goals/sessions";
 
 export interface GoalFileContext {
 	cwd: string;
+	sessionManager?: {
+		getSessionId?: () => string;
+	};
+}
+
+export function goalSessionId(ctx: GoalFileContext): string | undefined {
+	const raw = ctx.sessionManager?.getSessionId?.().trim();
+	return raw ? safeIdPart(raw) : undefined;
+}
+
+export function goalsDirectoryForContext(ctx: GoalFileContext): string {
+	const sessionId = goalSessionId(ctx);
+	return sessionId ? `${SESSION_GOALS_DIR}/${sessionId}` : GOALS_DIR;
+}
+
+export function archivedGoalsDirectoryForContext(ctx: GoalFileContext): string {
+	return `${goalsDirectoryForContext(ctx)}/archived`;
 }
 
 export function withGoalMutationLock<T>(ctx: GoalFileContext, goalId: string, fn: () => T): T {
-	ensureDirectory(ctx, GOALS_DIR);
-	const lockPath = path.resolve(ctx.cwd, GOALS_DIR, `.goal-${safeIdPart(goalId)}.lock`);
+	const goalsDir = goalsDirectoryForContext(ctx);
+	ensureDirectory(ctx, goalsDir);
+	const lockPath = path.resolve(ctx.cwd, goalsDir, `.goal-${safeIdPart(goalId)}.lock`);
 	try {
 		fs.mkdirSync(lockPath);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-			throw new Error(`Another pi-goal session is updating goal ${safeIdPart(goalId)}. Retry after it finishes.`);
+			throw new Error(`Another pi-goal process or branch is updating goal ${safeIdPart(goalId)}. Retry after it finishes.`);
 		}
 		throw error;
 	}
@@ -69,15 +88,17 @@ export function isSafeRelativeUnder(ctx: GoalFileContext, rootRel: string, relPa
 }
 
 export function isSafeActivePath(ctx: GoalFileContext, relPath: string | undefined): relPath is string {
+	const goalsDir = goalsDirectoryForContext(ctx);
 	return Boolean(
-		isSafeRelativeUnder(ctx, GOALS_DIR, relPath)
+		isSafeRelativeUnder(ctx, goalsDir, relPath)
 			&& /^active_goal_.*\.md$/.test(path.posix.basename(normalizeRelPath(relPath))),
 	);
 }
 
 export function isSafeArchivedPath(ctx: GoalFileContext, relPath: string | undefined): relPath is string {
+	const archivedGoalsDir = archivedGoalsDirectoryForContext(ctx);
 	return Boolean(
-		isSafeRelativeUnder(ctx, ARCHIVED_GOALS_DIR, relPath)
+		isSafeRelativeUnder(ctx, archivedGoalsDir, relPath)
 			&& /^goal_.*\.md$/.test(path.posix.basename(normalizeRelPath(relPath))),
 	);
 }
@@ -90,9 +111,19 @@ export function sanitizeGoalPaths(ctx: GoalFileContext, goal: GoalRecord): GoalR
 }
 
 export function ensureDirectory(ctx: GoalFileContext, relPath: string): void {
-	const absolutePath = path.resolve(ctx.cwd, relPath);
-	fs.mkdirSync(absolutePath, { recursive: true });
-	if (fs.lstatSync(absolutePath).isSymbolicLink()) throw new Error(`Goal directory is a symlink: ${relPath}`);
+	if (path.isAbsolute(relPath) || relPath.includes("\0")) throw new Error(`Unsafe goal directory: ${relPath}`);
+	const normalized = normalizeRelPath(relPath);
+	const segments = normalized.split("/").filter(Boolean);
+	if (segments.some((segment) => segment === "." || segment === "..")) throw new Error(`Unsafe goal directory: ${relPath}`);
+	let current = path.resolve(ctx.cwd);
+	for (const segment of segments) {
+		current = path.join(current, segment);
+		if (fs.existsSync(current)) {
+			if (fs.lstatSync(current).isSymbolicLink()) throw new Error(`Goal directory contains a symlink: ${relPath}`);
+			continue;
+		}
+		fs.mkdirSync(current);
+	}
 }
 
 export function resolveGoalPath(ctx: GoalFileContext, rootRel: string, relPath: string): string {
@@ -119,20 +150,20 @@ export function safeUnlinkGoalFile(ctx: GoalFileContext, rootRel: string, relPat
 	if (fs.existsSync(filePath) && !fs.lstatSync(filePath).isSymbolicLink()) fs.unlinkSync(filePath);
 }
 
-export function makeActiveGoalPath(goal: GoalRecord): string {
-	return `${GOALS_DIR}/active_goal_${timestampForFile(goal.createdAt)}_${safeIdPart(goal.id)}.md`;
+export function makeActiveGoalPath(goal: GoalRecord, ctx: GoalFileContext = { cwd: process.cwd() }): string {
+	return `${goalsDirectoryForContext(ctx)}/active_goal_${timestampForFile(goal.createdAt)}_${safeIdPart(goal.id)}.md`;
 }
 
-export function makeArchivedGoalPath(goal: GoalRecord): string {
-	return `${ARCHIVED_GOALS_DIR}/goal_${timestampForFile(goal.updatedAt)}_${safeIdPart(goal.id)}.md`;
+export function makeArchivedGoalPath(goal: GoalRecord, ctx: GoalFileContext = { cwd: process.cwd() }): string {
+	return `${archivedGoalsDirectoryForContext(ctx)}/goal_${timestampForFile(goal.updatedAt)}_${safeIdPart(goal.id)}.md`;
 }
 
 export function activePathForGoal(ctx: GoalFileContext, goal: GoalRecord): string {
-	return isSafeActivePath(ctx, goal.activePath) ? goal.activePath : makeActiveGoalPath(goal);
+	return isSafeActivePath(ctx, goal.activePath) ? goal.activePath : makeActiveGoalPath(goal, ctx);
 }
 
 export function archivedPathForGoal(ctx: GoalFileContext, goal: GoalRecord): string {
-	return isSafeArchivedPath(ctx, goal.archivedPath) ? goal.archivedPath : makeArchivedGoalPath(goal);
+	return isSafeArchivedPath(ctx, goal.archivedPath) ? goal.archivedPath : makeArchivedGoalPath(goal, ctx);
 }
 
 function taskCheckbox(status: TaskStatus): string {
@@ -263,11 +294,12 @@ export function parseGoalFile(filePath: string): GoalRecord | null {
 }
 
 function writeActiveGoalFileUnlocked(ctx: GoalFileContext, current: GoalRecord): GoalRecord {
+	const goalsDir = goalsDirectoryForContext(ctx);
 	const activePath = activePathForGoal(ctx, current);
 	const revision = current.contentHash ? (current.revision ?? 1) + 1 : (current.revision ?? 1);
 	const draft = sanitizeGoalPaths(ctx, { ...current, activePath, revision, updatedAt: nowIso() });
 	const next = { ...draft, contentHash: goalContentHash(draft) };
-	atomicWriteGoalFile(ctx, GOALS_DIR, activePath, serializeGoalFile(next));
+	atomicWriteGoalFile(ctx, goalsDir, activePath, serializeGoalFile(next));
 	return next;
 }
 
@@ -286,11 +318,12 @@ export function mutateActiveGoalFileCas(
 	mutate: (latest: GoalRecord) => GoalRecord,
 ): GoalRecord {
 	return withGoalMutationLock(ctx, expected.id, () => {
+		const goalsDir = goalsDirectoryForContext(ctx);
 		if (!isSafeActivePath(ctx, expected.activePath)) throw new Error("Goal has no safe active path for mutation.");
-		const disk = parseGoalFile(resolveGoalPath(ctx, GOALS_DIR, expected.activePath));
-		if (!disk || disk.id !== expected.id) throw new Error("The focused goal was replaced or removed by another session.");
+		const disk = parseGoalFile(resolveGoalPath(ctx, goalsDir, expected.activePath));
+		if (!disk || disk.id !== expected.id) throw new Error("The focused goal was replaced or removed in this session namespace.");
 		if (disk.revision !== expected.revision || disk.contentHash !== expected.contentHash) {
-			throw new Error("The focused goal changed in another session. Reload and retry the mutation.");
+			throw new Error("The focused goal changed in another process or branch. Reload and retry the mutation.");
 		}
 		return writeActiveGoalFileUnlocked(ctx, mutate(disk));
 	});
@@ -303,23 +336,26 @@ export function archiveActiveGoalFileCas(
 	archiveRecord: GoalRecord = expected,
 ): GoalRecord {
 	return withGoalMutationLock(ctx, expected.id, () => {
+		const goalsDir = goalsDirectoryForContext(ctx);
 		if (!isSafeActivePath(ctx, expected.activePath)) throw new Error("Goal has no safe active path for archival.");
-		const disk = parseGoalFile(resolveGoalPath(ctx, GOALS_DIR, expected.activePath));
-		if (!disk || disk.id !== expected.id) throw new Error("The focused goal was replaced or removed by another session.");
+		const disk = parseGoalFile(resolveGoalPath(ctx, goalsDir, expected.activePath));
+		if (!disk || disk.id !== expected.id) throw new Error("The focused goal was replaced or removed in this session namespace.");
 		if (disk.revision !== expected.revision || disk.contentHash !== expected.contentHash) {
-			throw new Error("The focused goal changed in another session. Reload and retry the archival.");
+			throw new Error("The focused goal changed in another process or branch. Reload and retry the archival.");
 		}
 		return archiveGoalFileUnlocked(ctx, { ...archiveRecord, activePath: disk.activePath });
 	});
 }
 
 function archiveGoalFileUnlocked(ctx: GoalFileContext, current: GoalRecord): GoalRecord {
+	const goalsDir = goalsDirectoryForContext(ctx);
+	const archivedGoalsDir = archivedGoalsDirectoryForContext(ctx);
 	const archivedPath = archivedPathForGoal(ctx, current);
 	const next = sanitizeGoalPaths(ctx, { ...current, archivedPath, updatedAt: nowIso() });
 	delete next.activePath;
-	atomicWriteGoalFile(ctx, ARCHIVED_GOALS_DIR, archivedPath, serializeGoalFile(next));
+	atomicWriteGoalFile(ctx, archivedGoalsDir, archivedPath, serializeGoalFile(next));
 	if (isSafeActivePath(ctx, current.activePath)) {
-		const activePath = resolveGoalPath(ctx, GOALS_DIR, current.activePath);
+		const activePath = resolveGoalPath(ctx, goalsDir, current.activePath);
 		if (fs.existsSync(activePath)) {
 			if (fs.lstatSync(activePath).isSymbolicLink()) {
 				throw new Error(`Refusing to archive symlinked goal file: ${current.activePath}`);
@@ -342,7 +378,7 @@ export function archiveGoalFile(ctx: GoalFileContext, current: GoalRecord): Goal
 export function mergeGoalPromptFromDisk(ctx: GoalFileContext, current: GoalRecord): GoalRecord {
 	if (!isSafeActivePath(ctx, current.activePath)) return current;
 	try {
-		const parsed = parseGoalFile(resolveGoalPath(ctx, GOALS_DIR, current.activePath));
+		const parsed = parseGoalFile(resolveGoalPath(ctx, goalsDirectoryForContext(ctx), current.activePath));
 		if (!parsed) return current;
 		return { ...current, objective: parsed.objective };
 	} catch {
@@ -351,7 +387,8 @@ export function mergeGoalPromptFromDisk(ctx: GoalFileContext, current: GoalRecor
 }
 
 function readGoalFilesInActiveDirectory(ctx: GoalFileContext): GoalRecord[] {
-	const root = path.resolve(ctx.cwd, GOALS_DIR);
+	const goalsDir = goalsDirectoryForContext(ctx);
+	const root = path.resolve(ctx.cwd, goalsDir);
 	let entries: string[];
 	try {
 		if (fs.lstatSync(root).isSymbolicLink()) return [];
@@ -363,9 +400,9 @@ function readGoalFilesInActiveDirectory(ctx: GoalFileContext): GoalRecord[] {
 		.filter((name) => /^active_goal_.*\.md$/.test(name))
 		.sort((a, b) => a.localeCompare(b))
 		.map((name) => {
-			const relPath = `${GOALS_DIR}/${name}`;
+			const relPath = `${goalsDir}/${name}`;
 			if (!isSafeActivePath(ctx, relPath)) return null;
-			const parsed = parseGoalFile(resolveGoalPath(ctx, GOALS_DIR, relPath));
+			const parsed = parseGoalFile(resolveGoalPath(ctx, goalsDir, relPath));
 			if (!parsed) return null;
 			return sanitizeGoalPaths(ctx, { ...parsed, activePath: relPath });
 		})
@@ -386,4 +423,52 @@ export function readActiveGoalPool(ctx: GoalFileContext): Map<string, GoalRecord
 		pool.set(goal.id, goal);
 	}
 	return pool;
+}
+
+function migrationSourceFromPath(ctx: GoalFileContext, relPath: string | undefined, goalId: string): GoalRecord | null {
+	if (!relPath || path.isAbsolute(relPath) || relPath.includes("\0")) return null;
+	const normalized = normalizeRelPath(relPath);
+	if (!/^active_goal_.*\.md$/.test(path.posix.basename(normalized))) return null;
+	const goalsRoot = path.resolve(ctx.cwd, GOALS_DIR);
+	const absolutePath = path.resolve(ctx.cwd, normalized);
+	const relative = path.relative(goalsRoot, absolutePath);
+	if (relative.startsWith("..") || path.isAbsolute(relative)) return null;
+	try {
+		if (fs.lstatSync(absolutePath).isSymbolicLink()) return null;
+		const realRoot = fs.realpathSync(goalsRoot);
+		const realFile = fs.realpathSync(absolutePath);
+		const realRelative = path.relative(realRoot, realFile);
+		if (realRelative.startsWith("..") || path.isAbsolute(realRelative)) return null;
+		const parsed = parseGoalFile(realFile);
+		return parsed?.id === goalId && parsed.status !== "complete" ? parsed : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Copy the exact active goal referenced by an older session transcript into
+ * this session's private namespace. The source is intentionally retained:
+ * another historical session may still need it for its own one-time migration.
+ */
+export function migrateActiveGoalIntoSession(
+	ctx: GoalFileContext,
+	goalId: string,
+	transcriptGoal?: GoalRecord | null,
+): GoalRecord | null {
+	if (!goalSessionId(ctx)) return transcriptGoal ?? null;
+	const existing = readActiveGoalPool(ctx).get(goalId);
+	if (existing) return existing;
+
+	let source = migrationSourceFromPath(ctx, transcriptGoal?.activePath, goalId);
+	if (!source) {
+		const legacy = readActiveGoalPool({ cwd: ctx.cwd }).get(goalId);
+		if (legacy) source = legacy;
+	}
+	if (!source) return null;
+
+	const detached = cloneGoal(source);
+	delete detached.activePath;
+	delete detached.archivedPath;
+	return writeActiveGoalFile(ctx, detached);
 }

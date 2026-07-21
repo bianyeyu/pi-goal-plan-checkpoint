@@ -9,7 +9,7 @@ The extension is designed around one rule: **the user owns intent**. An explicit
 - **Two goal styles** — Regular goals for open-ended research and implementation. Sisyphus goals for patient ordered execution, one step at a time.
 - **Natural-language goal creation** — Explicit requests such as “create a goal to finish X” let the agent call `create_goal` immediately, without a redundant confirmation dialog. `/goals` remains available as an opt-in legacy drafting flow.
 - **Full lifecycle** — Pause blocked goals, resume when unblocked, abort obsolete work, complete when done. Auto-continue keeps the agent working across turns until completion, interruption, or the empty-turn guard.
-- **Multiple open goals** — Keep several goals in `.pi/goals/`. Each session focuses one at a time; switch with `/goal-focus`.
+- **Session-private goals** — Each Pi session keeps its own durable goal pool under `.pi/goals/sessions/<session-id>/`; sessions sharing a cwd do not inherit or mutate one another's goals.
 - **Above-editor status widget** — See the current goal, status, file path, and progress at a glance while the agent works.
 - **Structured task lists with subtasks** — Break goals into trackable tasks. Agents can mark individual tasks or subtasks complete without stopping the turn. Subtask IDs are validated for uniqueness and depth.
 - **Prompt-guided Plan Mode** — Natural language or `/plan <topic>` (maximum 1,000 characters) starts read-only investigation by instruction, saves a durable Markdown plan (maximum 100,000 characters), and waits for revision-bound explicit approval before converting it into a goal (maximum 2,000-character objective). Approval is one-shot and invalidates when the plan changes. It intentionally adds no tool sandbox or Bash allowlist.
@@ -19,7 +19,7 @@ The extension is designed around one rule: **the user owns intent**. An explicit
 - **Schema-gated tools** — Agents see only the tools relevant to the current lifecycle phase: drafting, active, paused, or tweaking. Lifecycle tools like `pause_goal`, `complete_task`, and `abort_goal` appear and disappear automatically.
 - **Immutable objective** — The agent cannot silently change your goal. Objective updates require a `/goal-tweak` drafting flow with explicit user confirmation.
 - **Built-in questionnaire tools** — During drafting, agents can ask structured questions through `goal_question` and `goal_questionnaire` without depending on external packages.
-- **Disk-backed state** — Active and archived goals persist in `.pi/goals/`. Goal state survives session compaction, workspace switches, and context churn.
+- **Disk-backed state** — Active and archived goals persist in a session namespace. Goal state survives compaction and session resume without leaking into unrelated sessions in the same workspace.
 - **Optional workflow bridge** — Trusted extensions can coordinate snapshots, CAS checkpoints, lifecycle state, and additive completion gates through Pi's shared event bus. See [the versioned protocol and safety boundaries](docs/workflow-bridge.md).
 - **Configurable settings** — Tune the auditor model, disable the task system or contracts, and set subtask depth through `/goal-settings` or `.pi/pi-goal-x-settings.json`.
 
@@ -60,7 +60,7 @@ Create a goal to add structured logging to the auth module and keep working unti
 Flow:
 
 1. If the request is explicit, the agent calls `create_goal` directly; no confirmation dialog is shown.
-2. The finalized goal and optional task list are written to `.pi/goals/`.
+2. The finalized goal and optional task list are written to `.pi/goals/sessions/<session-id>/`.
 3. The new goal becomes this session's focus. Existing open goals remain available through `/goal-focus`.
 4. The agent works until completion, pause, abort, interruption, or the empty-turn guard.
 5. For long work, `checkpoint_goal` updates the bounded durable checkpoint in the same Markdown file.
@@ -90,7 +90,7 @@ If the objective is already final and should start immediately, use:
 /goals-set <objective>  Immediately create and start a regular goal
 /sisyphus-set <objective> Immediately create and start a Sisyphus-style goal
 /goal-status            Show focused goal state
-/goal-list              List all open goals in .pi/goals/
+/goal-list              List all open goals owned by this session
 /goal-focus             Choose this session's focused goal
 /goal-tweak <change>    Draft a revision to the focused active/paused goal
 /goal-pause             Pause the focused active goal
@@ -106,17 +106,18 @@ If the objective is already final and should start immediately, use:
 
 Pressing `Esc` or aborting an active run pauses the goal so it does not remain falsely active.
 
-## Multiple open goals and focus
+## Session-private goals and focus
 
 `pi-goal` separates durable goals from session focus:
 
-- **Goal pool**: every open goal is an `active_goal_*.md` file under `.pi/goals/`.
+- **Goal pool**: every open goal for the current session is an `active_goal_*.md` file under `.pi/goals/sessions/<session-id>/`.
 - **Focused goal**: the current pi session has one focused goal id stored in a `pi-goal-focus` custom session entry.
 - **No focus in markdown**: goal files describe the goal itself; they do not record which session is focused on them.
 - **Branch-local focus**: because focus is reconstructed from the current session branch, `/tree` navigation can restore a different focus for a different branch.
 - **One continuation chain**: auto-continue only schedules work for the focused goal in the current session.
+- **No cwd inheritance**: a new session starts unfocused and does not scan or adopt goals belonging to another session at the same project path.
 
-Creating a goal with `/goals`, `/sisyphus`, `/goals-set`, or `/sisyphus-set` no longer clears other open goals. It creates a new active goal file and focuses it. Use `/goal-list` to inspect open goals and `/goal-focus` to switch the session focus. If the latest focus entry explicitly clears focus, or points at a missing/stale goal, a remaining single open goal is not auto-focused; single-open auto-focus only happens when no focus entry exists at all. If multiple open goals exist and the session has no valid focus, `/goal-resume`, `/goal-clear`, `/goal-abort`, `/goal-pause`, and `/goal-tweak` ask the user to choose a goal instead of acting on all of them.
+Creating a goal with `/goals`, `/sisyphus`, `/goals-set`, or `/sisyphus-set` leaves other goals in the same session untouched, creates a new active goal file, and focuses it. Use `/goal-list` to inspect this session's open goals and `/goal-focus` to switch focus. A separate Pi session in the same cwd sees none of them. Historical project-level goals are copied into a private namespace only when that session's transcript explicitly references the goal; the legacy source is retained so another historical session can migrate independently.
 
 ## Agent tools
 
@@ -205,13 +206,14 @@ The shipped gates are intentionally small and mechanical.
 ## Files
 
 ```text
-.pi/goals/active_goal_<timestamp>_<id>.md
-.pi/goals/archived/goal_<timestamp>_<id>.md
+.pi/goals/sessions/<session-id>/active_goal_<timestamp>_<id>.md
+.pi/goals/sessions/<session-id>/archived/goal_<timestamp>_<id>.md
+.pi/goals/sessions/<session-id>/goal_events.jsonl
 .pi/plans/active_plan_<timestamp>_<id>.md
 .pi/plans/archived/plan_<timestamp>_<id>.md
 ```
 
-Multiple `active_goal_*.md` files may exist simultaneously. This is the project-level open goal pool. The selected/focused goal is intentionally not stored in these files; focus lives in session custom state.
+Multiple `active_goal_*.md` files may exist simultaneously inside one session namespace. The selected/focused goal is intentionally not stored in these files; focus lives in session custom state. Other session namespaces are neither listed nor mutated.
 
 Each file contains:
 
@@ -221,7 +223,7 @@ Each file contains:
 
 Before commands, tools, and lifecycle hooks act on a focused goal, the runtime reconciles the focused record against the active goal file on disk. External archive/delete/status changes therefore win over stale in-memory state and cannot resurrect deleted active files. Prompt-body edits are still picked up from the `# Goal Prompt` section; focus is never stored in goal markdown. Every existing-goal mutation (including checkpoints, task changes, lifecycle state, tweaks, accounting, completion state, and archival) uses one per-goal mutation lock plus revision/content-hash CAS, preserving unrelated newer fields or rejecting a stale snapshot. Plan saves and conversion use the equivalent project plan lock and CAS; legacy v1 plan files are upgraded in memory with a derived revision/hash.
 
-Goal paths are constrained to `.pi/goals/` and `.pi/goals/archived/`; absolute paths, traversal, NUL bytes, symlinks, and unsafe metadata paths are rejected.
+Goal paths are constrained to the current `.pi/goals/sessions/<session-id>/` namespace and its `archived/` directory; absolute paths, traversal, NUL bytes, symlinks, and unsafe metadata paths are rejected.
 
 ## Configuration
 
@@ -311,7 +313,7 @@ extensions/widgets/goal-notifications.ts widget-style notification text
 - **Schema beats prompt walls**: recurring failure modes are handled by validators and tool-call interceptors.
 - **Visible contracts**: confirmed goals and completion reports are printed fully into the conversation.
 - **Lifecycle-shaped tool surface**: the agent sees only tools appropriate to the current phase.
-- **Disk-backed continuity**: goal state survives context churn and can be audited from `.pi/goals/`.
+- **Disk-backed continuity**: goal state survives context churn and can be audited from the current session namespace.
 - **Human-owned focus**: the agent may work on the focused goal, but only user commands/UI selection switch focus.
 
 ## Upstream

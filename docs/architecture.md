@@ -13,14 +13,14 @@ This document describes the shipped `pi-goal` extension as it exists now. It foc
 - usage accounting;
 - coordination with extracted prompt, storage, policy, questionnaire, goal-pool, and widget modules.
 
-The runtime is a focused-goal view over a project goal pool:
+The runtime is a focused-goal view over the current session's private goal pool:
 
 ```ts
 let goalsById: Map<string, GoalRecord>;
 let focusedGoalId: string | null;
 ```
 
-`goalsById` is reconstructed from `.pi/goals/active_goal_*.md` plus compatible legacy session entries. `focusedGoalId` is reconstructed from branch-local `pi-goal-focus` session entries. The focused id is not serialized into goal markdown.
+`goalsById` is reconstructed from `.pi/goals/sessions/<session-id>/active_goal_*.md` plus compatible goals explicitly referenced by that session's historical transcript. `focusedGoalId` is reconstructed from branch-local `pi-goal-focus` session entries. The focused id is not serialized into goal markdown.
 
 Reusable logic is split into smaller modules:
 
@@ -49,10 +49,10 @@ Reusable logic is split into smaller modules:
   │         ├─ targeted reconnaissance is prompt-guided, not hard-blocked
   │         └─ propose_goal_draft validates focus/objective and asks user to confirm
   │              ├─ Continue Chatting: keep clarifying without creating a goal
-  │              └─ Confirm: create active goal, write .pi/goals file, focus it, print full objective
+  │              └─ Confirm: create active goal in the session namespace, focus it, print full objective
   │
   ├─ /goals-set or /sisyphus-set
-  │    └─ direct user command creates active goal, writes .pi/goals file, focuses it, and starts execution
+  │    └─ direct user command creates an active session goal, focuses it, and starts execution
   │
   ├─ focused active goal
   │    ├─ autoContinue queues checkpoint turns
@@ -66,8 +66,8 @@ Reusable logic is split into smaller modules:
   │    └─ abort_goal can archive without resuming
   │
   ├─ multiple open goals
-  │    ├─ /goal-list shows the project goal pool
-  │    ├─ /goal-focus chooses the session focus
+  │    ├─ /goal-list shows this session's goal pool
+  │    ├─ /goal-focus chooses the branch-local focus
   │    └─ unfocused sessions guide the user to choose instead of letting the agent decide
   │
   └─ /goal-clear or /goal-abort archives the focused goal or cancels drafting
@@ -75,10 +75,10 @@ Reusable logic is split into smaller modules:
 
 ## Goal pool and session focus
 
-The disk layout already supports multiple active files. The extension now treats those files as the durable project-level open goal pool:
+Each session owns a durable open-goal pool:
 
 ```text
-.pi/goals/active_goal_<timestamp>_<id>.md
+.pi/goals/sessions/<session-id>/active_goal_<timestamp>_<id>.md
 ```
 
 `readActiveGoalPool(ctx)` scans that directory, ignores invalid files and symlinks, parses each safe active file, sanitizes metadata paths, drops completed records, and returns a deterministic `Map<goalId, GoalRecord>`.
@@ -93,11 +93,11 @@ Session focus is separate. Focus changes append a custom session entry:
 }
 ```
 
-Because this is stored with `pi.appendEntry("pi-goal-focus", ...)`, it is session/branch-local and is not sent to the LLM. On `session_start` and `session_tree`, `loadState(ctx)` scans `ctx.sessionManager.getBranch()` for the latest focus entry, scans active goal files, and resolves focus as follows:
+Because this is stored with `pi.appendEntry("pi-goal-focus", ...)`, it is session/branch-local and is not sent to the LLM. On `session_start` and `session_tree`, `loadState(ctx)` scans `ctx.sessionManager.getBranch()` for focus/state entries, scans only the current session namespace, migrates only historical goals referenced by that transcript, and resolves focus as follows:
 
 1. Use a valid focused id from the latest focus entry.
 2. If the latest focus entry explicitly has `focusedGoalId: null`, or points at a missing/stale goal, remain unfocused.
-3. If no focus entry exists, merge a compatible legacy `pi-goal-state { version: 3, goal }` goal and focus it. If disk already has the same id, the disk record wins and the legacy session record only supplies focus.
+3. If no focus entry exists, merge a compatible legacy `pi-goal-state { version: 3, goal }` goal and focus it. If the private namespace already has the same id, the disk record wins and the legacy session record only supplies focus.
 4. If no focus entry exists and exactly one open goal exists, auto-focus it for compatibility.
 5. If multiple open goals exist and no valid focus exists, remain unfocused until `/goal-focus`, `/goal-resume`, `/goal-clear`, `/goal-abort`, `/goal-pause`, or `/goal-tweak` asks the user to choose.
 
@@ -175,11 +175,11 @@ The extension does not disable tools, add a Bash allowlist, or return a custom c
 
 ## Disk format
 
-Active and archived goal files live under `.pi/goals/`. Multiple active files may exist simultaneously. One project plan may be active under `.pi/plans/`.
+Active and archived goal files live under a session-private namespace. Multiple active files may exist simultaneously within that namespace. One project plan may be active under `.pi/plans/`.
 
 ```text
-.pi/goals/active_goal_<timestamp>_<id>.md
-.pi/goals/archived/goal_<timestamp>_<id>.md
+.pi/goals/sessions/<session-id>/active_goal_<timestamp>_<id>.md
+.pi/goals/sessions/<session-id>/archived/goal_<timestamp>_<id>.md
 ```
 
 Each goal file has extension-owned metadata, a user-editable `# Goal Prompt` section, optional tasks, and an optional bounded `## Checkpoint` containing only the latest current state and next action. Before focused commands, tools, and lifecycle hooks act, the runtime re-reads the focused active file and reconciles lifecycle state from disk. External pause/archive/delete/status changes therefore win over stale memory and deleted active files are not resurrected. Prompt-body edits are still picked up from `# Goal Prompt`; session focus is never written to these files.
