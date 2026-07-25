@@ -89,7 +89,7 @@ test("complete_goal schema has additionalProperties: false to reject unknown par
 test("complete_goal without status throws correct error message", () => {
 	const source = readFileSync("extensions/goal.ts", "utf8");
 	const updateGoalIdx = source.indexOf('name: "complete_goal"');
-	const registerBlock = source.substring(updateGoalIdx, updateGoalIdx + 4000);
+	const registerBlock = source.substring(updateGoalIdx, updateGoalIdx + 4500);
 	assert.ok(!registerBlock.includes("params.updatedObjective"),
 		"Phase 1 updatedObjective handling must be removed");
 	assert.ok(registerBlock.includes('"complete_goal requires status=complete when marking a goal complete."'),
@@ -190,13 +190,11 @@ test("goal evolution instruction mentions /goal-tweak instead of updatedObjectiv
 	const goal = makeGoal();
 
 	const contText = continuationPrompt(goal);
-	assert.ok(contText.includes("Goal evolution:"), "continuationPrompt must include Goal evolution instruction");
-	assert.ok(!contText.includes("updatedObjective"), "continuationPrompt must NOT reference updatedObjective");
-	assert.ok(contText.includes("immutable"), "continuationPrompt must mention the goal is immutable");
-	assert.ok(contText.includes("/goal-tweak"), "continuationPrompt must instruct user to run /goal-tweak");
+	assert.ok(!contText.includes("updatedObjective"), "continuation marker must NOT reference updatedObjective");
+	assert.ok(!contText.includes(goal.objective), "continuation marker must not duplicate the Goal objective");
 
 	const goalText = goalPrompt(goal);
-	assert.ok(goalText.includes("Goal evolution:"), "goalPrompt must include Goal evolution instruction");
 	assert.ok(!goalText.includes("updatedObjective"), "goalPrompt must NOT reference updatedObjective");
-	assert.ok(goalText.includes("/goal-tweak"), "goalPrompt must instruct user to run /goal-tweak");
+	assert.ok(goalText.includes("/goal-tweak"), "the active Goal prompt must route changed intent through /goal-tweak");
+	assert.ok(goalText.includes("silently redefine"), "the active Goal prompt must forbid silent objective changes");
 });

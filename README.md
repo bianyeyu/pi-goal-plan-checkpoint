@@ -12,13 +12,13 @@ The extension is designed around one rule: **the user owns intent**. An explicit
 - **Session-private goals** — Each Pi session keeps its own durable goal pool under `.pi/goals/sessions/<session-id>/`; sessions sharing a cwd do not inherit or mutate one another's goals.
 - **Above-editor status widget** — See the current goal, status, file path, and progress at a glance while the agent works.
 - **Structured task lists with subtasks** — Break goals into trackable tasks. Agents can mark individual tasks or subtasks complete without stopping the turn. Subtask IDs are validated for uniqueness and depth.
-- **Prompt-guided Plan Mode** — Natural language or `/plan <topic>` (maximum 1,000 characters) starts read-only investigation by instruction, saves a durable Markdown plan (maximum 100,000 characters), and waits for revision-bound explicit approval before converting it into a goal (maximum 2,000-character objective). Approval is one-shot and invalidates when the plan changes. It intentionally adds no tool sandbox or Bash allowlist.
+- **Prompt-guided Plan Mode** — Natural language or `/plan <topic>` (maximum 1,000 characters) starts read-only investigation by instruction, can ask blocking questions through the built-in TUI questionnaire, saves a durable Markdown plan (maximum 100,000 characters), and opens a scrollable review of the exact saved revision before Approve/Continue/Save-only choices and Goal conversion (maximum 2,000-character objective). Approval is one-shot and invalidates when the plan changes. It intentionally adds no tool sandbox or Bash allowlist.
 - **Durable checkpoints** — `checkpoint_goal` keeps the latest current-state and next-action checkpoint inside the active goal Markdown file so long work survives context churn without growing an unbounded log.
 - **Verification contracts** — Attach plain-text requirements to a goal or task (e.g. "Run npm test, zero failures"). The agent must provide matching evidence before `complete_goal` or `complete_task` will succeed.
 - **Independent completion auditor** — When a goal is marked complete, a separate pi agent inspects the workspace, verifies every success criterion, and approves or rejects before the goal is archived. You can press Escape during an audit to abort it. Configure the auditor model via `/goal-settings`.
 - **Schema-gated tools** — Agents see only the tools relevant to the current lifecycle phase: drafting, active, paused, or tweaking. Lifecycle tools like `pause_goal`, `complete_task`, and `abort_goal` appear and disappear automatically.
 - **Immutable objective** — The agent cannot silently change your goal. Objective updates require a `/goal-tweak` drafting flow with explicit user confirmation.
-- **Built-in questionnaire tools** — During drafting, agents can ask structured questions through `goal_question` and `goal_questionnaire` without depending on external packages.
+- **Built-in questionnaire tools** — During Goal drafting, active Goal work, and Plan investigation/review, agents can ask structured questions through `goal_question` and `goal_questionnaire` without depending on external packages.
 - **Disk-backed state** — Active and archived goals persist in a session namespace. Goal state survives compaction and session resume without leaking into unrelated sessions in the same workspace.
 - **Optional workflow bridge** — Trusted extensions can coordinate snapshots, CAS checkpoints, lifecycle state, and additive completion gates through Pi's shared event bus. See [the versioned protocol and safety boundaries](docs/workflow-bridge.md).
 - **Configurable settings** — Tune the auditor model, disable the task system or contracts, and set subtask depth through `/goal-settings` or `.pi/pi-goal-x-settings.json`.
@@ -99,8 +99,9 @@ If the objective is already final and should start immediately, use:
 /goal-abort             Abort/archive the focused goal or cancel drafting
 /goal-clear             Archive the focused goal or cancel drafting
 /plan <topic>           Start prompt-guided Plan Mode
-/plan-status            Show the active plan revision
-/plan-approve           Explicitly approve that exact revision once
+/plan-status            Show active Plan metadata
+/plan-view              Review the exact Plan body read-only
+/plan-approve           Review and approve that exact revision once
 /plan-clear             Archive and clear Plan Mode
 ```
 
@@ -125,8 +126,8 @@ The extension exposes tools only when they make sense for the current lifecycle 
 
 | Tool | Visible when | Purpose |
 |---|---|---|
-| `goal_question` | drafting / tweak drafting | Ask one focused user question |
-| `goal_questionnaire` | drafting / tweak drafting | Ask multiple structured questions |
+| `goal_question` | drafting / active Goal / active Plan | Ask one focused user question |
+| `goal_questionnaire` | drafting / active Goal / active Plan | Ask multiple structured questions |
 | `get_goal` | always | Read the focused goal state; mentions other open goals when present |
 | `propose_goal_draft` | drafting only (goal creation) | Submit a concrete draft for user confirmation |
 | `propose_goal_tweak` | tweak drafting only | Submit a revision to an existing goal (shows Confirm / Continue Chatting dialog) |
@@ -139,7 +140,7 @@ The extension exposes tools only when they make sense for the current lifecycle 
 | `propose_goal_tweak` | tweak drafting only | Submit a revision to the focused goal (shows Confirm / Continue Chatting dialog) |
 | `checkpoint_goal` | focused active goal | Replace the bounded durable current-state/next-action checkpoint |
 | `start_plan` | always | Start prompt-guided read-only investigation and create `.pi/plans/` state |
-| `save_plan` | always | Save the complete Markdown plan and wait for user approval |
+| `save_plan` | always | Save the complete Markdown plan, show the exact revision in a scrollable TUI review, offer Approve/Continue/Save-only, and end the planning turn |
 | `execute_plan` | always | After current-turn clear English/Chinese interactive or RPC approval, `/plan-approve`, or UI approval of the exact revision/hash, atomically consume approval, archive the plan, and convert it into a goal with a maximum 2,000-character objective and at most 50 initial tasks |
 | `step_complete` | hidden / legacy | Compatibility no-op; Sisyphus no longer requires a step counter |
 | `create_goal` | always | Immediately create and focus a goal after an explicit natural-language user request; optional initial tasks; no confirmation dialog |
@@ -155,6 +156,8 @@ The agent may do minimal read-only reconnaissance when it directly improves the 
 When a draft is proposed, the confirmation UI shows a full plain-text report with draft details, the original topic, and the proposed goal. If the confirmation UI throws in interactive mode, creation fails closed and confirmation remains active; it never auto-creates a goal. When a draft is confirmed, the tool result includes the full final objective, not a one-line summary, and normal work tools (`write`, `read`, `bash`, `edit`) are available for execution. This makes the confirmed contract visible in the conversation as well as on disk.
 
 While goal confirmation or tweak drafting is active, old goal execution is suspended: active-goal prompts, accounting, and auto-continue checkpoints do not run for the previously focused goal.
+
+When `save_plan` finishes a Plan revision, the Markdown file remains authoritative and the exact saved body is rendered ephemerally in a scrollable TUI review before any approval choice. The review defaults to **Save only** and Escape is fail-closed. `/plan-view`, `/plan-approve`, and `execute_plan` fallback approval reuse the body-visible review; no full Plan body is copied into bounded session state or control markers.
 
 ## Completion behavior
 
@@ -208,7 +211,7 @@ The shipped gates are intentionally small and mechanical.
 ```text
 .pi/goals/sessions/<session-id>/active_goal_<timestamp>_<id>.md
 .pi/goals/sessions/<session-id>/archived/goal_<timestamp>_<id>.md
-.pi/goals/sessions/<session-id>/goal_events.jsonl
+.pi/goals/sessions/<session-id>/goal_events.jsonl  # legacy compatibility; new runtime does not append
 .pi/plans/active_plan_<timestamp>_<id>.md
 .pi/plans/archived/plan_<timestamp>_<id>.md
 ```
@@ -221,7 +224,7 @@ Each file contains:
 2. a user-editable `# Goal Prompt` section;
 3. progress/status information.
 
-Before commands, tools, and lifecycle hooks act on a focused goal, the runtime reconciles the focused record against the active goal file on disk. External archive/delete/status changes therefore win over stale in-memory state and cannot resurrect deleted active files. Prompt-body edits are still picked up from the `# Goal Prompt` section; focus is never stored in goal markdown. Every existing-goal mutation (including checkpoints, task changes, lifecycle state, tweaks, accounting, completion state, and archival) uses one per-goal mutation lock plus revision/content-hash CAS, preserving unrelated newer fields or rejecting a stale snapshot. Plan saves and conversion use the equivalent project plan lock and CAS; legacy v1 plan files are upgraded in memory with a derived revision/hash.
+Before commands, tools, and lifecycle hooks act on a focused goal, the runtime reconciles the focused record against the active goal file on disk. External archive/delete/status changes therefore win over stale in-memory state and cannot resurrect deleted active files. Prompt-body edits are still picked up from the `# Goal Prompt` section; focus is never stored in goal markdown. Semantic existing-goal mutations—including checkpoints, task changes, lifecycle state, tweaks, completion state, and archival—use one per-goal mutation lock plus revision/content-hash CAS, preserving unrelated newer fields or rejecting a stale snapshot. Ordinary tool-boundary usage accounting stays in memory to avoid a durable write per tool and is flushed with semantic mutations, compaction, and clean shutdown. Plan saves and conversion use the equivalent project plan lock and CAS; legacy v1 plan files are upgraded in memory with a derived revision/hash.
 
 Goal paths are constrained to the current `.pi/goals/sessions/<session-id>/` namespace and its `archived/` directory; absolute paths, traversal, NUL bytes, symlinks, and unsafe metadata paths are rejected.
 
@@ -296,14 +299,17 @@ extensions/goal-pool.ts            open-goal pool, focus resolution, list/select
 extensions/goal-core.ts            display helpers
 extensions/goal-draft.ts           lightweight confirmation prompt, proposal validation, drafting tool gate
 extensions/goal-policy.ts          lifecycle, pause/resume/complete, and Sisyphus policy
-extensions/goal-auditor.ts         independent pi auditor agent for completion approval, config, and progress tracking
-extensions/goal-ledger.ts         event append, read, validation, sanitization, and reconstruction
+extensions/goal-auditor.ts         independent pi auditor agent for completion approval and event-derived progress
+extensions/goal-ledger.ts          legacy ledger read/write compatibility and reconstruction utilities
+extensions/goal-session-state.ts   bounded session references with legacy full-state compatibility
+extensions/plan-session-state.ts   bounded Plan ownership references
 extensions/goal-questionnaire.ts   built-in question UI and question tool registration
 extensions/goal-tool-names.ts      centralized published tool names and allowlists
 extensions/prompts/goal-prompts.ts active, continuation, tweak, and stale prompts
 extensions/storage/goal-files.ts   goal file paths, serialization, parsing, archive IO
 extensions/widgets/goal-widget.ts  above-editor goal beacon component
 extensions/widgets/goal-notifications.ts widget-style notification text
+extensions/widgets/plan-review-dialog.ts scrollable exact-revision Plan review and approval UI
 ```
 
 ## Design principles
@@ -311,7 +317,7 @@ extensions/widgets/goal-notifications.ts widget-style notification text
 - **User owns intent**: only the user starts, replaces, resumes, clears, or confirms goals; the agent may only pause, complete, or abort through schema-gated lifecycle tools with evidence/reason.
 - **One commit path**: normal goal creation goes through drafting and confirmation.
 - **Schema beats prompt walls**: recurring failure modes are handled by validators and tool-call interceptors.
-- **Visible contracts**: confirmed goals and completion reports are printed fully into the conversation.
+- **Visible contracts**: confirmed goals and completion reports are printed fully into the conversation; saved Plans are shown in the TUI before approval.
 - **Lifecycle-shaped tool surface**: the agent sees only tools appropriate to the current phase.
 - **Disk-backed continuity**: goal state survives context churn and can be audited from the current session namespace.
 - **Human-owned focus**: the agent may work on the focused goal, but only user commands/UI selection switch focus.

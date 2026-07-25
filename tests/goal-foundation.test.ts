@@ -13,8 +13,9 @@ import {
 	type GoalWorkflowCompletionGateRequest,
 } from "../extensions/goal-workflow-protocol.ts";
 import { createPlan, MAX_PLAN_LENGTH, revisePlan } from "../extensions/plan-record.ts";
+import { planSessionState } from "../extensions/plan-session-state.ts";
 import { goalsDirectoryForContext, parseGoalFile, withGoalMutationLock, writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
-import { withPlanLock, writeActivePlanFile } from "../extensions/storage/plan-files.ts";
+import { readLatestActivePlan, withPlanLock, writeActivePlanFile } from "../extensions/storage/plan-files.ts";
 
 function harness(
 	cwd = mkdtempSync(path.join(tmpdir(), "pi-goal-foundation-")),
@@ -26,6 +27,8 @@ function harness(
 	const handlers = new Map<string, Function[]>();
 	const entries: unknown[] = [];
 	const confirmations: string[] = [];
+	const confirmationBodies: string[] = [];
+	const notifications: string[] = [];
 	const eventHandlers = new Map<string, Set<(value: unknown) => void>>();
 	const events = {
 		on(channel: string, handler: (value: unknown) => void) {
@@ -52,12 +55,12 @@ function harness(
 	};
 	const ctx = {
 		cwd, hasUI, mode: hasUI ? "tui" : "rpc",
-		ui: { notify() {}, setStatus() {}, setWidget() {}, onTerminalInput() { return () => {}; }, confirm: async (title: string) => { confirmations.push(title); return confirmationAnswers.shift() ?? false; }, theme: { fg: (_n: string, text: string) => text } },
+		ui: { notify(message: string) { notifications.push(message); }, setStatus() {}, setWidget() {}, onTerminalInput() { return () => {}; }, confirm: async (title: string, body: string) => { confirmations.push(title); confirmationBodies.push(body); return confirmationAnswers.shift() ?? false; }, theme: { fg: (_n: string, text: string) => text } },
 		sessionManager: { getBranch: () => entries, getEntries: () => entries, getCwd: () => cwd, getSessionId: () => "foundation" },
 		getSystemPrompt: () => "BASE", isIdle: () => true, hasPendingMessages: () => false, abort() {},
 	};
 	goalExtension(pi as any);
-	return { cwd, tools, commands, handlers, confirmations, events, ctx: ctx as any };
+	return { cwd, tools, commands, handlers, entries, confirmations, confirmationBodies, notifications, events, ctx: ctx as any };
 }
 
 async function execute(h: ReturnType<typeof harness>, name: string, params: Record<string, unknown>) {
@@ -86,16 +89,79 @@ test("execute_plan fails closed immediately after save without user approval", a
 	} finally { rmSync(h.cwd, { recursive: true, force: true }); }
 });
 
+test("plan-view and plan-approve expose the exact saved body before command approval", async () => {
+	const h = harness(undefined, true, [true]);
+	try {
+		const marker = "COMMAND_REVIEW_EXACT_PLAN_BODY";
+		await execute(h, "start_plan", { topic: "Review command surfaces" });
+		await execute(h, "save_plan", { plan: marker });
+		await h.commands.get("plan-view").handler("", h.ctx);
+		assert.ok(h.notifications.some((message) => message.includes(marker)), "/plan-view fallback must show the exact Plan body");
+		await h.commands.get("plan-approve").handler("", h.ctx);
+		assert.match(h.confirmationBodies.at(-1) ?? "", new RegExp(marker), "/plan-approve must show the exact Plan body");
+		const beforeExecuteConfirmations = h.confirmations.length;
+		await execute(h, "execute_plan", { objective: "Execute reviewed command plan" });
+		assert.equal(h.confirmations.length, beforeExecuteConfirmations, "reviewed command approval must be consumed without another blind prompt");
+	} finally { rmSync(h.cwd, { recursive: true, force: true }); }
+});
+
+test("resumed TUI natural-language approval reviews the exact saved body before execution", async () => {
+	const cwd = mkdtempSync(path.join(tmpdir(), "pi-goal-resumed-plan-review-"));
+	const writer = harness(cwd);
+	const resumed = harness(cwd, true, [true]);
+	try {
+		const marker = "RESUMED_TUI_EXACT_PLAN_BODY";
+		await execute(writer, "start_plan", { topic: "Resume and review" });
+		await execute(writer, "save_plan", { plan: marker });
+		resumed.entries.push(...structuredClone(writer.entries));
+		await startSession(resumed);
+		await approve(resumed, "Approved", "interactive");
+		await execute(resumed, "execute_plan", { objective: "Execute resumed reviewed Plan" });
+		assert.match(resumed.confirmationBodies[0] ?? "", new RegExp(marker));
+	} finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("Plan revision changes during visible approval are rejected after the dialog closes", async () => {
+	const cwd = mkdtempSync(path.join(tmpdir(), "pi-goal-plan-review-race-"));
+	const writer = harness(cwd);
+	const resumed = harness(cwd, true);
+	try {
+		const marker = "VISIBLE_BEFORE_CONCURRENT_REPLACEMENT";
+		await execute(writer, "start_plan", { topic: "Concurrent review" });
+		await execute(writer, "save_plan", { plan: marker });
+		resumed.entries.push(...structuredClone(writer.entries));
+		await startSession(resumed);
+		await approve(resumed, "Approved", "interactive");
+		(resumed.ctx.ui as any).confirm = async (title: string, body: string) => {
+			resumed.confirmations.push(title);
+			resumed.confirmationBodies.push(body);
+			withPlanLock({ cwd }, () => {
+				const current = readLatestActivePlan({ cwd });
+				assert.ok(current);
+				writeActivePlanFile({ cwd }, revisePlan(current, { plan: "A newer concurrent revision" }));
+			});
+			return true;
+		};
+		await assert.rejects(
+			execute(resumed, "execute_plan", { objective: "Must reject stale review" }),
+			/replaced, revised, or cleared/,
+		);
+		assert.match(resumed.confirmationBodies[0] ?? "", new RegExp(marker));
+	} finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 test("same-plan save CAS and revision-bound approval reject stale races", async () => {
 	const cwd = mkdtempSync(path.join(tmpdir(), "pi-goal-plan-cas-"));
 	const first = harness(cwd);
 	const stale = harness(cwd);
 	try {
 		await execute(first, "start_plan", { topic: "Shared revision" });
+		stale.entries.push(...structuredClone(first.entries));
 		await startSession(stale);
 		await execute(first, "save_plan", { plan: "Revision two" });
 		await assert.rejects(execute(stale, "save_plan", { plan: "Stale overwrite" }), /changed in another session/i);
 
+		stale.entries.splice(0, stale.entries.length, ...structuredClone(first.entries));
 		await startSession(stale);
 		await approve(first);
 		await execute(stale, "save_plan", { plan: "Revision three" });
@@ -210,6 +276,7 @@ test("UI accept/reject, command approval, turn expiry, and validation expiry are
 		assert.equal(accepted.confirmations.length, 0, "invalid parameters must not prompt");
 		await execute(accepted, "execute_plan", {});
 		assert.equal(accepted.confirmations.length, 1);
+		assert.match(accepted.confirmationBodies[0] ?? "", /1\. Execute/, "execute_plan fallback approval must show the exact Plan body");
 	} finally { rmSync(accepted.cwd, { recursive: true, force: true }); }
 
 	const lockFailure = harness();
@@ -259,14 +326,16 @@ test("an actual legacy v1 plan file can be saved, approved, and executed", async
 	const h = harness();
 	try {
 		mkdirSync(path.join(h.cwd, ".pi/plans"), { recursive: true });
-		writeFileSync(path.join(h.cwd, ".pi/plans/active_plan_legacy.md"), `${JSON.stringify({
+		const legacyPlan = {
 			version: 1,
 			id: "legacy-file",
 			topic: "Legacy file conversion",
 			status: "investigating",
 			createdAt: "2026-01-01T00:00:00.000Z",
 			updatedAt: "2026-01-01T00:00:00.000Z",
-		})}\n\n# Plan Topic\n\nLegacy file conversion\n`, "utf8");
+		};
+		writeFileSync(path.join(h.cwd, ".pi/plans/active_plan_legacy.md"), `${JSON.stringify(legacyPlan)}\n\n# Plan Topic\n\nLegacy file conversion\n`, "utf8");
+		h.entries.push({ type: "custom", customType: "pi-goal-plan-state", data: { version: 1, plan: legacyPlan } });
 		await startSession(h);
 		const saved = await execute(h, "save_plan", { plan: "1. Convert legacy file" });
 		assert.equal(saved.details.revision, 2);
@@ -286,8 +355,8 @@ test("recovery keeps a newer same-id plan active and conversion does not dedupli
 		oldGoal.sourcePlanContentHash = base.contentHash;
 		const h = harness(cwd);
 		writeActiveGoalFile(h.ctx, oldGoal);
-		const newer = revisePlan(base, { status: "awaiting_approval", plan: "Newer approved revision" });
-		writeActivePlanFile({ cwd }, newer);
+		const newer = writeActivePlanFile({ cwd }, revisePlan(base, { status: "awaiting_approval", plan: "Newer approved revision" }));
+		h.entries.push({ type: "custom", customType: "pi-goal-plan-state", data: planSessionState(newer) });
 
 		await startSession(h);
 		await approve(h, "I approve the plan", "rpc");

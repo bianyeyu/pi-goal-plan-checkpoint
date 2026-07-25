@@ -46,9 +46,9 @@ function harness(sharedCwd?: string, sessionId = "test-session") {
 			setStatus() {},
 			setWidget() {},
 			onTerminalInput() { return () => {}; },
-			confirm(title: string) { confirmations.push(title); throw new Error("unexpected confirmation"); },
-			select(title: string) { confirmations.push(title); throw new Error("unexpected selection"); },
-			custom() { confirmations.push("custom"); throw new Error("unexpected custom dialog"); },
+			confirm(title: string) { confirmations.push(title); return true; },
+			select(title: string) { confirmations.push(title); return "Save only"; },
+			custom() { confirmations.push("custom"); throw new Error("mock custom UI unavailable"); },
 			theme: { fg: (_name: string, text: string) => text },
 		},
 		sessionManager: {
@@ -100,12 +100,69 @@ test("explicit natural-language create_goal writes goal and tasks without confir
 		const parsed = parseGoalFile(path.join(goalsDir, files[0]!));
 		assert.equal(parsed?.objective, "Implement the durable planning workflow");
 		assert.equal(parsed?.taskList?.tasks.length, 2);
+		const stateEntries = h.entries.filter((entry: any) => entry.customType === "pi-goal-state");
+		assert.ok(stateEntries.length > 0);
+		for (const entry of stateEntries as any[]) {
+			const serialized = JSON.stringify(entry.data);
+			assert.equal(entry.data.version, 4);
+			assert.ok(Buffer.byteLength(serialized) <= 512, `Goal state reference was ${Buffer.byteLength(serialized)} bytes`);
+			assert.equal(serialized.includes("Implement the durable planning workflow"), false);
+			assert.equal(serialized.includes("Add plan storage"), false);
+		}
 
 		const checkpoint = h.tools.get("checkpoint_goal");
 		await execute(checkpoint, { summary: "Storage implemented and tested", nextAction: "Run the full suite" }, h.ctx);
 		const updated = parseGoalFile(path.join(goalsDir, files[0]!));
 		assert.equal(updated?.checkpoint?.summary, "Storage implemented and tested");
 		assert.equal(updated?.checkpoint?.nextAction, "Run the full suite");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("ordinary tool accounting stays in memory until clean shutdown flush", async () => {
+	const h = harness();
+	const realDateNow = Date.now;
+	try {
+		await execute(h.tools.get("create_goal"), { objective: "Measure accounting writes" }, h.ctx);
+		const goalsDir = sessionGoalsDir(h.ctx);
+		const file = path.join(goalsDir, readdirSync(goalsDir).find((name) => name.startsWith("active_goal_"))!);
+		const before = readFileSync(file, "utf8");
+		const beforeGoal = parseGoalFile(file)!;
+		const beforeEntries = h.entries.filter((entry: any) => entry.customType === "pi-goal-state").length;
+		const start = realDateNow();
+		Date.now = () => start + 2_500;
+
+		await h.handlers.get("tool_execution_end")?.[0]?.({ toolName: "read" }, h.ctx);
+		assert.equal(readFileSync(file, "utf8"), before, "tool_execution_end must not write the Goal file");
+		assert.equal(h.entries.filter((entry: any) => entry.customType === "pi-goal-state").length, beforeEntries);
+
+		await h.handlers.get("session_shutdown")?.[0]?.({}, h.ctx);
+		const flushed = parseGoalFile(file)!;
+		assert.ok(flushed.usage.activeSeconds >= 2);
+		assert.ok((flushed.revision ?? 0) > (beforeGoal.revision ?? 0));
+	} finally {
+		Date.now = realDateNow;
+		h.cleanup();
+	}
+});
+
+test("post-compaction injection represents the focused objective and checkpoint exactly once", async () => {
+	const h = harness();
+	try {
+		const objective = "UNIQUE_POST_COMPACT_OBJECTIVE";
+		const checkpointSummary = "UNIQUE_POST_COMPACT_CHECKPOINT";
+		const nextAction = "UNIQUE_POST_COMPACT_NEXT";
+		await execute(h.tools.get("create_goal"), { objective }, h.ctx);
+		await execute(h.tools.get("checkpoint_goal"), { summary: checkpointSummary, nextAction }, h.ctx);
+		await h.handlers.get("session_before_compact")?.[0]?.({}, h.ctx);
+		await h.handlers.get("session_compact")?.[0]?.({}, h.ctx);
+		const injected = await h.handlers.get("before_agent_start")?.[0]?.({ systemPrompt: "BASE", prompt: "continue" }, h.ctx);
+		const prompt = injected?.systemPrompt ?? "";
+		assert.match(prompt, /POST-COMPACTION RESYNC/);
+		for (const marker of [objective, checkpointSummary, nextAction]) {
+			assert.equal(prompt.split(marker).length - 1, 1, `${marker} must appear exactly once`);
+		}
 	} finally {
 		h.cleanup();
 	}
@@ -160,7 +217,8 @@ test("Plan Mode stays prompt-guided, saves Markdown, and converts approved plan 
 		const planText = "## Findings\nAuth is centralized.\n\n## Steps\n1. Add validation\n2. Add tests";
 		const saved = await execute(save, { plan: planText }, h.ctx);
 		assert.equal(saved.terminate, true);
-		assert.deepEqual(h.confirmations, []);
+		assert.equal(h.confirmations[0], "custom");
+		assert.match(h.confirmations[1] ?? "", /Auth is centralized/, "fallback Plan handoff must display the saved body");
 		const planFiles = readdirSync(path.join(h.cwd, ".pi/plans")).filter((name) => name.startsWith("active_plan_"));
 		assert.equal(planFiles.length, 1);
 		assert.match(readFileSync(path.join(h.cwd, ".pi/plans", planFiles[0]!), "utf8"), /awaiting_approval/);
@@ -177,7 +235,7 @@ test("Plan Mode stays prompt-guided, saves Markdown, and converts approved plan 
 		}, h.ctx);
 		assert.equal(converted.terminate, undefined, "approved plans should continue directly into execution");
 		assert.match(converted.content[0].text, /Plan archived: \.pi\/plans\/archived\/plan_/);
-		assert.deepEqual(h.confirmations, []);
+		assert.equal(h.confirmations.length, 2, "reviewed natural-language approval should not add a blind second prompt");
 		assert.equal(readdirSync(path.join(h.cwd, ".pi/plans")).some((name) => name.startsWith("active_plan_")), false);
 		assert.equal(readdirSync(path.join(h.cwd, ".pi/plans/archived")).some((name) => name.startsWith("plan_")), true);
 		const goalsDir = sessionGoalsDir(h.ctx);
@@ -253,24 +311,33 @@ test("compaction persistence cannot revert a newer revision of the same plan", a
 	}
 });
 
-test("stale sessions cannot overwrite a plan replaced by another session", async () => {
+test("a foreign same-cwd session cannot adopt, replace, approve, clear, or execute an active Plan", async () => {
 	const cwd = mkdtempSync(path.join(tmpdir(), "pi-goal-plan-race-"));
-	const first = harness(cwd);
-	const second = harness(cwd);
+	const first = harness(cwd, "plan-owner");
+	const second = harness(cwd, "plan-foreign");
 	try {
 		await execute(first.tools.get("start_plan"), { topic: "First plan" }, first.ctx);
-		await execute(second.tools.get("start_plan"), { topic: "Second plan" }, second.ctx);
-		const beforeCompact = first.handlers.get("session_before_compact")?.[0];
-		assert.ok(beforeCompact);
-		await beforeCompact({}, first.ctx);
+		await second.handlers.get("session_start")?.[0]?.({ reason: "startup" }, second.ctx);
+
 		await assert.rejects(
-			execute(first.tools.get("save_plan"), { plan: "Stale first plan" }, first.ctx),
-			/requires an active plan|replaced by another session/,
+			execute(second.tools.get("start_plan"), { topic: "Second plan" }, second.ctx),
+			/another pi session owns the active plan/i,
 		);
-		await first.commands.get("plan-clear").handler("", first.ctx);
+		await assert.rejects(execute(second.tools.get("save_plan"), { plan: "Foreign overwrite" }, second.ctx), /requires an active plan/i);
+		await assert.rejects(execute(second.tools.get("execute_plan"), { objective: "Foreign conversion" }, second.ctx), /requires (?:an active|a saved) plan/i);
+		await assert.rejects(second.commands.get("plan-approve").handler("", second.ctx), /no current plan revision/i);
+		await second.commands.get("plan-clear").handler("", second.ctx);
+
 		const active = readdirSync(path.join(cwd, ".pi/plans")).filter((name) => name.startsWith("active_plan_"));
 		assert.equal(active.length, 1);
-		assert.match(readFileSync(path.join(cwd, ".pi/plans", active[0]!), "utf8"), /Second plan/);
+		assert.match(readFileSync(path.join(cwd, ".pi/plans", active[0]!), "utf8"), /First plan/);
+
+		// The owning session can still revise and replace its own Plan.
+		await execute(first.tools.get("save_plan"), { plan: "Owner revision" }, first.ctx);
+		await execute(first.tools.get("start_plan"), { topic: "Owner replacement" }, first.ctx);
+		const replacement = readdirSync(path.join(cwd, ".pi/plans")).filter((name) => name.startsWith("active_plan_"));
+		assert.equal(replacement.length, 1);
+		assert.match(readFileSync(path.join(cwd, ".pi/plans", replacement[0]!), "utf8"), /Owner replacement/);
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
 	}

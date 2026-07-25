@@ -6,7 +6,6 @@ import path from "node:path";
 import test from "node:test";
 
 import goalExtension from "../extensions/goal.ts";
-import { readGoalLedger } from "../extensions/goal-ledger.ts";
 import { createGoal } from "../extensions/goal-record.ts";
 import { archiveGoalFile, archivedGoalsDirectoryForContext, writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
 
@@ -62,8 +61,6 @@ test("goal archival surfaces deletion failure and startup retries the completed 
 		assert.equal(existsSync(activeAbsolute), false, "startup recovery must finish deleting the completed active record");
 		assert.equal(readdirSync(path.join(cwd, archivedGoalsDirectoryForContext(ctx))).filter((name) => name.startsWith("goal_")).length, 1,
 			"retry should overwrite the deterministic archive path instead of creating duplicates");
-		assert.ok(readGoalLedger(ctx).events.some((event) => event.type === "goal_completed" && event.goalId === goal.id),
-			"recovery should append the completion ledger event");
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
 	}

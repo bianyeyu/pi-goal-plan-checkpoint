@@ -38,6 +38,11 @@ export interface GoalCheckpoint {
 	updatedAt: string;
 }
 
+export interface GoalAuditRejection {
+	report: string;
+	at: string;
+}
+
 export interface GoalRecord {
 	id: string;
 	objective: string;
@@ -63,6 +68,8 @@ export interface GoalRecord {
 	skipAuditor?: boolean;
 	taskList?: GoalTaskList;
 	checkpoint?: GoalCheckpoint;
+	/** Latest bounded semantic rejection; replaces the unbounded event-ledger dependency. */
+	lastAuditRejection?: GoalAuditRejection;
 	/** Plain-text description of what verification evidence is required before completing this goal. */
 	verificationContract?: string;
 }
@@ -155,6 +162,7 @@ export function cloneGoal(goal: GoalRecord): GoalRecord {
 			? { ...goal.taskList, tasks: goal.taskList.tasks.map(cloneGoalTask) }
 			: undefined,
 		checkpoint: goal.checkpoint ? { ...goal.checkpoint } : undefined,
+		lastAuditRejection: goal.lastAuditRejection ? { ...goal.lastAuditRejection } : undefined,
 	};
 }
 
@@ -297,6 +305,11 @@ export function normalizeGoalRecord(value: unknown): GoalRecord | null {
 		skipAuditor: raw.skipAuditor === true ? true : undefined,
 		taskList: normalizeTaskList(raw.taskList),
 		checkpoint: normalizeCheckpoint(raw.checkpoint),
+		lastAuditRejection: (() => {
+			const rejection = asRecord(raw.lastAuditRejection);
+			const report = typeof rejection?.report === "string" ? rejection.report.trim().slice(0, 1_000) : "";
+			return report ? { report, at: typeof rejection?.at === "string" ? rejection.at : timestamp } : undefined;
+		})(),
 		verificationContract: typeof raw.verificationContract === "string" ? raw.verificationContract : undefined,
 	};
 	const calculatedHash = goalContentHash(normalized);

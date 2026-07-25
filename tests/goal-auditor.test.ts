@@ -175,6 +175,40 @@ test("buildGoalAuditorPrompt shows both verification summary and contract when b
 	assert.ok(prompt.includes("6. End with exactly <approved/>"));
 });
 
+test("runGoalCompletionAuditor derives progress from events without a progress-only model tool", async () => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-goal-auditor-tools-"));
+	try {
+		let createOptions: any;
+		let listener: ((event: any) => void) | undefined;
+		const mockSession = {
+			abort() {},
+			dispose() {},
+			subscribe(callback: (event: any) => void) { listener = callback; return () => {}; },
+			async prompt() {
+				listener?.({ type: "tool_execution_start", toolName: "read", args: { path: "README.md" } });
+				listener?.({ type: "tool_execution_end", toolName: "read" });
+				listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Verified.\n<approved/>" }] } });
+			},
+		};
+		const progress: string[] = [];
+		const result = await runGoalCompletionAuditor({
+			ctx: { cwd, model: undefined } as any,
+			goal: goal(),
+			detailedSummary: "test",
+			settings: {},
+			onProgress: (value) => progress.push(value.phase),
+			createSession: async (options: any) => { createOptions = options; return { session: mockSession } as any; },
+		});
+		assert.equal(result.approved, true);
+		assert.deepEqual(createOptions.tools, ["read", "grep", "find", "ls", "bash"]);
+		assert.equal(createOptions.customTools, undefined);
+		assert.ok(progress.includes("tool_executing"));
+		assert.ok(progress.includes("done"));
+	} finally {
+		fs.rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
 test("runGoalCompletionAuditor returns aborted error when signal is already aborted (pre-flight)", async () => {
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-goal-auditor-test-"));
 	try {

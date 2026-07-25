@@ -537,11 +537,11 @@ export function registerQuestionnaireTools(pi: ExtensionAPI): void {
 		label: "goal_question",
 		description:
 			"Ask the user a focused single question through pi-goal's built-in goal_question UI. " +
-			"This is the single-question alias for goal_questionnaire and is allowed during drafting.",
+			"This is the single-question alias for goal_questionnaire and is allowed during Goal drafting, active Goal work, and Plan investigation/review.",
 		promptSnippet: "Ask the user a focused question with optional choices.",
 		promptGuidelines: [
 			"Use goal_question when exactly one user decision is required before proceeding.",
-			"During drafting this is allowed; it returns user Q&A into the conversation and is not task execution.",
+			"During Goal drafting or Plan investigation/review this returns user Q&A into the conversation and is not task execution.",
 			"Prefer concise options. Use allowFreeText=false only when the user must pick from fixed choices.",
 		],
 		parameters: Type.Object({
@@ -599,12 +599,12 @@ export function registerQuestionnaireTools(pi: ExtensionAPI): void {
 		label: "goal_questionnaire",
 		description:
 			"Ask the user one or more questions via pi-goal's built-in goal_questionnaire UI. " +
-			"Use this during drafting when you need structured grill/Q&A before propose_goal_draft; " +
+			"Use this during Goal drafting or Plan investigation/review when structured Q&A is needed; " +
 			"batch related questions into one call. Returns Q&A records in the conversation history.",
 		promptSnippet: "Ask the user one or more structured questions with choices and optional free-text answers.",
 		promptGuidelines: [
-			"Use goal_questionnaire when a user decision or missing requirement blocks a concrete draft.",
-			"During /goals or /sisyphus intent discussion, goal_questionnaire is allowed when structured Q&A helps produce a concrete draft.",
+			"Use goal_questionnaire when a user decision or missing requirement blocks a concrete Goal draft or reliable Plan.",
+			"During /goals, /sisyphus, or Plan Mode, goal_questionnaire is allowed when structured Q&A materially improves the result.",
 			"Prefer 1-3 focused questions. Batch related choices in one questionnaire call instead of repeatedly interrupting the user.",
 			"Use recommended to mark the best default choice when there is one. Set allowCustom=false only for strict binary/choice prompts such as confirmation.",
 		],

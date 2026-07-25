@@ -78,12 +78,6 @@ import {
 	type GoalTask,
 	type GoalTaskList,
 } from "./goal-record.ts";
-import {
-	appendGoalEvent,
-	latestAuditorResultForGoal,
-	readGoalLedger,
-	type GoalLedgerEvent,
-} from "./goal-ledger.ts";
 import { buildCompactionSummary } from "./goal-compaction.ts";
 import {
 	archiveActiveGoalFileCas,
@@ -127,6 +121,7 @@ import {
 	samePlanRevision,
 	type PlanRecord,
 } from "./plan-record.ts";
+import { PLAN_SESSION_STATE_ENTRY, planSessionReference, planSessionState } from "./plan-session-state.ts";
 import {
 	archivePlanFile,
 	archivedPlanPathFor,
@@ -138,6 +133,7 @@ import { buildGoalRunningNotification } from "./widgets/goal-notifications.ts";
 import { GoalWidgetComponent, type AuditorWidgetProgress } from "./widgets/goal-widget.ts";
 import { showEscapeDialog, type EscapeDialogResult } from "./widgets/goal-escape-dialog.ts";
 import { showTaskListOverlay } from "./widgets/task-list-overlay.ts";
+import { showPlanReviewDialog } from "./widgets/plan-review-dialog.ts";
 import {
 	buildGoalWorkflowSnapshot,
 	GOAL_WORKFLOW_CHECKPOINT_REQUEST,
@@ -160,6 +156,7 @@ import {
 	type GoalWorkflowSnapshotResponse,
 } from "./goal-workflow-protocol.ts";
 
+import { goalSessionReference, goalSessionState } from "./goal-session-state.ts";
 import {
 	abortGoalCommandMessage,
 	buildAbortedByAgentGoal,
@@ -196,6 +193,10 @@ const STATUS_REFRESH_MS = 1000;
 const MAX_INITIAL_TASKS = 50;
 const MAX_PLAN_TOPIC_LENGTH = 1_000;
 const MAX_PLAN_OBJECTIVE_LENGTH = 2_000;
+const MAX_PLAN_REVIEW_FEEDBACK_LENGTH = 10_000;
+const PLAN_EXECUTE_REQUEST_ENTRY = "pi-goal-plan-execute-request";
+const PLAN_EXECUTE_REQUEST_VERSION = 1;
+type PlanSaveDecision = "approve" | "continue" | "save-only";
 
 function isClearPlanApproval(text: string): boolean {
 	const trimmed = text.trim();
@@ -509,6 +510,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
 	};
 	let activePlan: PlanRecord | null = null;
 	let planApproval: { planId: string; revision: number; contentHash: string; source: "user-turn" | "command" | "ui" } | null = null;
+	let reviewedPlanRevision: { planId: string; revision: number; contentHash: string } | null = null;
 	let continuationQueuedFor: string | null = null;
 	let continuationScheduledFor: string | null = null;
 	let continuationTimer: ReturnType<typeof setTimeout> | null = null;
@@ -534,6 +536,43 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		on() { return () => {}; },
 	};
 	const DEBUG_GOALS_DIR = ".pi/goals/debug";
+
+	function appendGoalState(goal: GoalRecord | null): void {
+		pi.appendEntry(STATE_ENTRY, goalSessionState(goal));
+	}
+
+	function latestSessionPlanReference(ctx: ExtensionContext): ReturnType<typeof planSessionReference> {
+		const entries = ctx.sessionManager.getBranch();
+		for (let index = entries.length - 1; index >= 0; index--) {
+			const entry = entries[index] as { type?: string; customType?: string; data?: unknown };
+			if (entry.type !== "custom" || entry.customType !== PLAN_SESSION_STATE_ENTRY) continue;
+			const reference = planSessionReference(entry.data);
+			if (reference !== undefined) return reference;
+		}
+		return undefined;
+	}
+
+	function sessionOwnsPlan(ctx: ExtensionContext, plan: PlanRecord): boolean {
+		const reference = latestSessionPlanReference(ctx);
+		return Boolean(reference
+			&& reference.id === plan.id
+			&& reference.revision === plan.revision
+			&& reference.contentHash === plan.contentHash);
+	}
+
+	function markPlanReviewed(plan: PlanRecord): void {
+		reviewedPlanRevision = { planId: plan.id, revision: plan.revision, contentHash: plan.contentHash };
+	}
+
+	function wasPlanReviewed(plan: PlanRecord): boolean {
+		return reviewedPlanRevision?.planId === plan.id
+			&& reviewedPlanRevision.revision === plan.revision
+			&& reviewedPlanRevision.contentHash === plan.contentHash;
+	}
+
+	function clearPlanReview(): void {
+		reviewedPlanRevision = null;
+	}
 
 	function workflowSnapshot(ctx: ExtensionContext): GoalWorkflowSnapshot | null {
 		return state.goal ? buildGoalWorkflowSnapshot(ctx.cwd, state.goal) : null;
@@ -609,7 +648,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
 				const committedSnapshot = workflowSnapshot(ctx)!;
 				// The CAS is already durable. Session/UI notification failures must not
 				// turn the committed checkpoint into a false failure response.
-				try { pi.appendEntry(STATE_ENTRY, goalDetails(state.goal)); } catch { /* best effort */ }
+				try { appendGoalState(state.goal); } catch { /* best effort */ }
 				try { syncGoalTools(); } catch { /* best effort */ }
 				try { updateUI(ctx); } catch { /* best effort */ }
 				response = { version: 1, requestId: request.requestId, ok: true, snapshot: committedSnapshot };
@@ -688,7 +727,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
 			// Preserve the legacy /goals and /sisyphus drafting flow for users who
 			// explicitly choose it.
 			active.add(PROPOSE_DRAFT_TOOL_NAME);
-			if (confirmationIntent !== null) {
+			if (confirmationIntent !== null || activePlan !== null) {
 				active.add(QUESTION_TOOL_NAME);
 				active.add(QUESTIONNAIRE_TOOL_NAME);
 			} else if (state.goal?.status === "active") {
@@ -718,19 +757,6 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		auditProgress = null;
 		goalWidgetComponent?.invalidate();
 		if (state.goal) {
-			try {
-				appendGoalEvent(ctx, {
-					type: "audit_skipped",
-					goalId: state.goal.id,
-					reason: "user_aborted",
-					provider: settings.provider,
-					model: settings.model,
-					thinkingLevel: settings.thinkingLevel,
-					at: nowIso(),
-				});
-			} catch {
-				// Ledger append failure should not block skip
-			}
 		}
 	}
 
@@ -797,6 +823,20 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		return turnStoppedFor.goalId;
 	}
 
+	function closingCompletionResult(): {
+		content: Array<{ type: "text"; text: string }>;
+		details: GoalStateEntry;
+		terminate: true;
+	} {
+		clearContinuationState();
+		if (state.goal) turnStoppedFor = { goalId: state.goal.id, turnSeq };
+		return {
+			content: [{ type: "text", text: "Goal completion stopped because the session is closing." }],
+			details: goalDetails(state.goal),
+			terminate: true,
+		};
+	}
+
 	function isActionableContinuationGoal(goalId: string | null | undefined): goalId is string {
 		return !!goalId && state.goal?.id === goalId && state.goal.status === "active" && state.goal.autoContinue;
 	}
@@ -823,7 +863,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		return openGoalsFromPool(goalsById);
 	}
 
-	function reconcileFocusedGoalFromDisk(ctx: ExtensionContext, opts: { preserveMemoryUsage?: boolean } = {}): boolean {
+	function reconcileFocusedGoalFromDisk(ctx: ExtensionContext, opts: { preserveMemoryUsage?: boolean } = { preserveMemoryUsage: true }): boolean {
 		const current = state.goal;
 		const fresh = readActiveGoalPool(ctx);
 		if (!focusedGoalId) {
@@ -847,7 +887,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
 			updateUI(ctx);
 			return false;
 		}
-		const reconciled = current && opts.preserveMemoryUsage
+		const reconciled = current && opts.preserveMemoryUsage !== false
 			? mergeFocusedGoalWithDisk({ memoryGoal: current, diskGoal })
 			: diskGoal;
 		goalsById = fresh;
@@ -873,16 +913,6 @@ export default function goalExtension(pi: ExtensionAPI): void {
 			if (tweakDraftingFor !== null && tweakDraftingFor !== focusedGoalId) tweakDraftingFor = null;
 		}
 		appendFocusEntry(focusedGoalId, reason);
-		// Append ledger event for focus changes
-		try {
-			if (focusedGoalId) {
-				appendGoalEvent(ctx, { type: "goal_focused", goalId: focusedGoalId, reason, at: nowIso() });
-			} else if (previousGoalId) {
-				appendGoalEvent(ctx, { type: "goal_unfocused", reason, at: nowIso() });
-			}
-		} catch {
-			// Ledger append failure should not crash focus change
-		}
 		syncGoalTools();
 		updateUI(ctx);
 	}
@@ -940,31 +970,32 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		return live;
 	}
 
-	function accountProgress(ctx: ExtensionContext, opts: { completedTurnTokens?: number } = {}): void {
+	function accountProgress(_ctx: ExtensionContext, opts: { completedTurnTokens?: number } = {}): void {
 		if (confirmationIntent !== null || tweakDraftingFor !== null || activePlan !== null) {
 			clearActiveAccounting();
 			return;
 		}
-		// Skip disk reconciliation for complete goals — they are pending archival at turn_end.
-		if (state.goal?.activePath && state.goal?.status !== "complete" && !reconcileFocusedGoalFromDisk(ctx, { preserveMemoryUsage: true })) return;
 		if (!state.goal || state.goal.status !== "active" || accounting.activeGoalId !== state.goal.id) {
 			beginAccounting();
 			return;
 		}
 
 		const now = Date.now();
-		const elapsedSeconds = accounting.lastAccountedAt === null ? 0 : Math.floor((now - accounting.lastAccountedAt) / 1000);
+		const elapsedSeconds = accounting.lastAccountedAt === null
+			? 0
+			: Math.max(0, Math.floor((now - accounting.lastAccountedAt) / 1000));
 		accounting.lastAccountedAt = now;
 
 		const tokens = Math.max(0, Math.trunc(opts.completedTurnTokens ?? 0));
 		if (tokens === 0 && elapsedSeconds === 0) return;
 
+		// Usage is advisory live telemetry. Keep it in memory on hot tool boundaries
+		// and flush only with semantic mutations, compaction, or clean shutdown.
 		const next = cloneGoal(state.goal);
 		next.usage.tokensUsed += tokens;
 		next.usage.activeSeconds += elapsedSeconds;
 		next.updatedAt = nowIso();
 		state.goal = next;
-		persist(ctx);
 	}
 
 	function syncGoalPromptFromDisk(ctx: ExtensionContext): boolean {
@@ -1046,8 +1077,10 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		}
 		state.goal = mutateActiveGoalFileCas(ctx, gateTarget, (latest) => ({
 			...latest,
+			usage: { ...gateTarget.usage },
 			status: "complete",
 			stopReason: "agent",
+			lastAuditRejection: undefined,
 			updatedAt: nowIso(),
 		}));
 		return { ok: true, goal: state.goal };
@@ -1057,16 +1090,13 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		const current = state.goal;
 		if (current) {
 			state.goal = { ...current, updatedAt: nowIso() };
-			if (ctx) {
-				const next = state.goal;
-				if (next) {
-					state.goal = next.status === "complete"
-						? archiveActiveGoalFileCas(ctx, next, next)
-						: commitExistingGoalMutation(ctx, next);
-				}
+			// Completion archival has focus/pool side effects and therefore has one
+			// owner: finalizeCompletedGoal(). Generic persistence must never archive.
+			if (ctx && state.goal?.status !== "complete") {
+				state.goal = commitExistingGoalMutation(ctx, state.goal);
 			}
 		}
-		pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
+		appendGoalState(state.goal);
 		syncGoalTools();
 		if (ctx) updateUI(ctx);
 	}
@@ -1075,7 +1105,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		if (!state.goal || state.goal.status === "complete") return;
 		if (syncGoalPromptFromDisk(ctx)) {
 			state.goal = { ...state.goal, updatedAt: nowIso() };
-			pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
+			appendGoalState(state.goal);
 		}
 		syncGoalTools();
 		updateUI(ctx);
@@ -1186,16 +1216,6 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		for (const completed of readCompletedActiveGoalFiles(ctx)) {
 			try {
 				const archived = archiveGoalFile(ctx, completed);
-				try {
-					appendGoalEvent(ctx, {
-						type: "goal_completed",
-						goalId: completed.id,
-						archivePath: archived.archivedPath,
-						at: nowIso(),
-					});
-				} catch {
-					// Ledger append failure does not invalidate a completed archive.
-				}
 			} catch (error) {
 				console.warn(`[pi-goal] Failed to recover completed goal archive ${completed.id}: ${error instanceof Error ? error.message : String(error)}`);
 			}
@@ -1217,6 +1237,14 @@ export default function goalExtension(pi: ExtensionAPI): void {
 				if (normalizedFocus?.focusedGoalId) transcriptGoalIds.add(normalizedFocus.focusedGoalId);
 			}
 			if (entry.customType === STATE_ENTRY) {
+				const reference = goalSessionReference(entry.data);
+				if (reference !== undefined) {
+					if (!legacyStateSeen) legacyStateSeen = true;
+					if (reference) transcriptGoalIds.add(reference.id);
+					continue;
+				}
+				// Legacy v3 entries embedded the complete Goal and remain ownership /
+				// migration hints for historical sessions.
 				const entryGoal = normalizeGoalRecord(asRecord(entry.data)?.goal);
 				if (!legacyStateSeen) {
 					legacyGoal = entryGoal;
@@ -1287,25 +1315,25 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		return archiveActiveGoalFileCas(ctx, expected, archived);
 	}
 
+	function finalizeCompletedGoal(ctx: ExtensionContext): boolean {
+		const completedGoal = state.goal;
+		if (!completedGoal || completedGoal.status !== "complete" || !completedGoal.activePath || completedGoal.archivedPath) return false;
+		const archived = archiveGoalFile(ctx, completedGoal);
+		resetGetGoalNudgeState(completedGoal.id);
+		goalsById.delete(completedGoal.id);
+		focusedGoalId = null;
+		appendFocusEntry(null, "completed");
+		syncGoalTools();
+		updateUI(ctx);
+		return true;
+	}
+
 	function stopActiveGoal(status: Exclude<GoalStatus, "active">, reason: StopReason | undefined, ctx: ExtensionContext): void {
 		if (!state.goal) return;
 		let next = mergeGoalPromptFromDisk(ctx, state.goal);
 		next = { ...next, status, stopReason: reason, updatedAt: nowIso() };
 		setGoal(next, ctx);
-		// Append ledger event for pauses (user or agent initiated)
 		if (status === "paused") {
-			try {
-				appendGoalEvent(ctx, {
-					type: "goal_paused",
-					goalId: next.id,
-					reason: reason ?? "unknown",
-					suggestedAction: next.pauseSuggestedAction,
-					status,
-					at: next.updatedAt,
-				});
-			} catch {
-				// Ledger append failure should not crash pause
-			}
 			emitWorkflowLifecycle(GOAL_WORKFLOW_LIFECYCLE_PAUSED, ctx, next.id, reason === "agent" ? "agent" : "user");
 		}
 	}
@@ -1666,7 +1694,6 @@ Verification contract:
 					kind: "checkpoint",
 					goalId: currentGoal.id,
 					status: currentGoal.status,
-					objective: currentGoal.objective,
 					timestamp: Date.now(),
 				},
 			},
@@ -1706,7 +1733,7 @@ Verification contract:
 		// keeps failed goal writes from leaving a phantom focused goal.
 		const persistedGoal = writeActiveGoalFile(ctx, goal);
 		setGoal(persistedGoal, ctx, false, "created");
-		pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
+		appendGoalState(state.goal);
 		beginAccounting();
 		// Reset continuation nudge state — this is a fresh goal.
 		resetGetGoalNudgeState(state.goal?.id);
@@ -1714,31 +1741,6 @@ Verification contract:
 		confirmationIntent = null;
 		ctx.ui.notify(buildGoalRunningNotification(config), "info");
 		if (startNow && state.goal?.autoContinue) queueContinuation(ctx, true);
-		// Append ledger event for durable history
-		const created = state.goal;
-		if (created) {
-			try {
-				appendGoalEvent(ctx, {
-					type: "goal_created",
-					goalId: created.id,
-					objective: created.objective,
-					sisyphus: created.sisyphus,
-					autoContinue: created.autoContinue,
-					at: created.createdAt,
-				});
-				if (created.taskList) {
-					appendGoalEvent(ctx, {
-						type: "task_list_set",
-						goalId: created.id,
-						taskCount: created.taskList.tasks.length,
-						blockCompletion: created.taskList.blockCompletion,
-						at: created.taskList.proposedAt,
-					});
-				}
-			} catch {
-				// Ledger append failure should not crash creation
-			}
-		}
 	}
 
 	async function startGoalTweakDrafting(hint: string, ctx: ExtensionContext): Promise<void> {
@@ -1911,7 +1913,7 @@ Verification contract:
 		replaceGoal({ objective, autoContinue: true, sisyphus: focus === "sisyphus" }, ctx, true, verificationContract);
 	}
 
-	function persistPlan(ctx: ExtensionContext): void {
+	function reconcilePlanAtBoundary(ctx: ExtensionContext): void {
 		const localPlan = activePlan;
 		withPlanLock(ctx, () => {
 			const diskPlan = readLatestActivePlan(ctx);
@@ -1919,31 +1921,104 @@ Verification contract:
 				// Another session replaced, cleared, or revised this plan. This stale
 				// session relinquishes Plan Mode instead of overwriting newer state.
 				activePlan = null;
+				clearPlanReview();
 				return;
 			}
-			activePlan = writeActivePlanFile(ctx, localPlan!);
+			// Plan transitions are already atomic on disk. Lifecycle boundaries
+			// reconcile ownership only; they must not rewrite unchanged content,
+			// advance updatedAt, or append duplicate session state.
+			activePlan = diskPlan;
 		});
-		pi.appendEntry("pi-goal-plan-state", { version: 1, plan: activePlan });
+	}
+
+	async function handleSavedPlanDecision(ctx: ExtensionContext, plan: PlanRecord): Promise<PlanSaveDecision> {
+		const review = await showPlanReviewDialog(ctx, plan, "handoff");
+		if (review.reviewed) markPlanReviewed(plan);
+		const decision: PlanSaveDecision = review.decision === "approve"
+			? "approve"
+			: review.decision === "continue"
+				? "continue"
+				: "save-only";
+
+		if (decision === "approve") {
+			planApproval = { planId: plan.id, revision: plan.revision, contentHash: plan.contentHash, source: "ui" };
+			try {
+				pi.sendMessage(
+					{
+						customType: PLAN_EXECUTE_REQUEST_ENTRY,
+						content: `[PI PLAN APPROVED planId=${plan.id} revision=${plan.revision}]\nThe user approved this exact saved Plan revision through the Plan handoff dialog. Call execute_plan with a faithful bounded objective and task list before doing implementation work.`,
+						display: true,
+						details: {
+							version: PLAN_EXECUTE_REQUEST_VERSION,
+							planId: plan.id,
+							revision: plan.revision,
+							contentHash: plan.contentHash,
+						},
+					},
+					{ triggerTurn: true, deliverAs: "followUp" },
+				);
+				return "approve";
+			} catch (error) {
+				planApproval = null;
+				ctx.ui.notify(`Plan approval was not queued: ${(error as Error).message}`, "warning");
+				return "save-only";
+			}
+		}
+
+		if (decision === "continue") {
+			let feedback: string | undefined;
+			try {
+				feedback = await ctx.ui.editor("What should be revised or discussed?", "");
+			} catch {
+				feedback = undefined;
+			}
+			const trimmed = feedback?.trim() ?? "";
+			if (trimmed.length > MAX_PLAN_REVIEW_FEEDBACK_LENGTH) {
+				ctx.ui.notify(`Plan feedback exceeds ${MAX_PLAN_REVIEW_FEEDBACK_LENGTH} characters and was not queued.`, "warning");
+				return "continue";
+			}
+			if (trimmed) {
+				try {
+					pi.sendUserMessage(trimmed, { deliverAs: "followUp" });
+				} catch (error) {
+					ctx.ui.notify(`Plan feedback was not queued: ${(error as Error).message}`, "warning");
+				}
+			}
+			return "continue";
+		}
+
+		return "save-only";
 	}
 
 	function loadPlanState(ctx: ExtensionContext): void {
-		activePlan = readLatestActivePlan(ctx);
-		if (!activePlan) return;
-		const loadedPlan = activePlan;
+		clearPlanReview();
+		const loadedPlan = readLatestActivePlan(ctx);
+		activePlan = null;
+		if (!loadedPlan) return;
+
+		// A goal in this session that already carries the exact Plan tuple is proof
+		// of a crash-interrupted conversion, even if the final session reference was
+		// not appended. Finish that idempotent transition before ownership checks.
 		const convertedGoal = Array.from(goalsById.values()).find((goal) => sourcePlanMatches(goal, loadedPlan));
-		if (!convertedGoal) return;
-		try {
-			const archived = withPlanLock(ctx, () => {
-				const diskPlan = readLatestActivePlan(ctx);
-				if (!diskPlan || !sourcePlanMatches(convertedGoal, diskPlan)) return null;
-				return archivePlanFile(ctx, diskPlan);
-			});
-			if (!archived) return;
-			activePlan = null;
-			pi.appendEntry("pi-goal-plan-state", { version: 1, plan: null });
-		} catch (error) {
-			ctx.ui.notify(`Could not finish recovered plan conversion: ${(error as Error).message}`, "warning");
+		if (convertedGoal) {
+			try {
+				const archived = withPlanLock(ctx, () => {
+					const diskPlan = readLatestActivePlan(ctx);
+					if (!diskPlan || !sourcePlanMatches(convertedGoal, diskPlan)) return null;
+					return archivePlanFile(ctx, diskPlan);
+				});
+				if (!archived) return;
+				pi.appendEntry(PLAN_SESSION_STATE_ENTRY, planSessionState(null));
+			} catch (error) {
+				ctx.ui.notify(`Could not finish recovered plan conversion: ${(error as Error).message}`, "warning");
+			}
+			return;
 		}
+
+		// Plans are still one-per-cwd, but ownership is session-local. A session
+		// must have emitted the exact bounded reference before it may mutate the
+		// disk Plan; unrelated sessions ignore it instead of adopting it.
+		if (sessionOwnsPlan(ctx, loadedPlan)) activePlan = loadedPlan;
 	}
 
 	function startPlan(topic: string, ctx: ExtensionContext): PlanRecord {
@@ -1952,7 +2027,12 @@ Verification contract:
 		if (trimmed.length > MAX_PLAN_TOPIC_LENGTH) throw new Error(`Plan topic exceeds the ${MAX_PLAN_TOPIC_LENGTH}-character limit.`);
 		const next = withPlanLock(ctx, () => {
 			const diskPlan = readLatestActivePlan(ctx);
-			if (diskPlan) archivePlanFile(ctx, diskPlan);
+			if (diskPlan) {
+				if (!activePlan || !samePlanRevision(diskPlan, activePlan) || !sessionOwnsPlan(ctx, diskPlan)) {
+					throw new Error("Another pi session owns the active Plan in this workspace. Finish or clear it in that session before starting a new Plan.");
+				}
+				archivePlanFile(ctx, diskPlan);
+			}
 			return writeActivePlanFile(ctx, createPlan(trimmed));
 		});
 		clearContinuationState();
@@ -1960,8 +2040,9 @@ Verification contract:
 		confirmationIntent = null;
 		tweakDraftingFor = null;
 		planApproval = null;
+		clearPlanReview();
 		activePlan = next;
-		pi.appendEntry("pi-goal-plan-state", { version: 1, plan: activePlan });
+		pi.appendEntry(PLAN_SESSION_STATE_ENTRY, planSessionState(activePlan));
 		syncGoalTools();
 		updateUI(ctx);
 		return activePlan;
@@ -1979,7 +2060,8 @@ Verification contract:
 		});
 		activePlan = null;
 		planApproval = null;
-		pi.appendEntry("pi-goal-plan-state", { version: 1, plan: null });
+		clearPlanReview();
+		pi.appendEntry(PLAN_SESSION_STATE_ENTRY, planSessionState(null));
 		syncGoalTools();
 		updateUI(ctx);
 		if (state.goal?.status === "active" && state.goal.autoContinue) {
@@ -1987,6 +2069,19 @@ Verification contract:
 			queueContinuation(ctx, true);
 		}
 		return archived;
+	}
+
+	function currentPlanRevision(ctx: ExtensionContext, requireSaved = false): PlanRecord {
+		return withPlanLock(ctx, () => {
+			const diskPlan = readLatestActivePlan(ctx);
+			if (!activePlan || !samePlanRevision(diskPlan, activePlan)) {
+				throw new Error("No current Plan revision is available. Reload Plan Mode and try again.");
+			}
+			if (requireSaved && (diskPlan?.status !== "awaiting_approval" || !diskPlan.plan)) {
+				throw new Error("No current saved Plan revision is available to approve.");
+			}
+			return diskPlan!;
+		});
 	}
 
 	async function showGoalStatus(ctx: ExtensionContext): Promise<void> {
@@ -2058,17 +2153,6 @@ Verification contract:
 		ctx.ui.notify("Goal resumed.", "info");
 		emitWorkflowLifecycle(GOAL_WORKFLOW_LIFECYCLE_RESUMED, ctx, state.goal.id, "user");
 		queueContinuation(ctx, true);
-		// Append ledger event for resumption
-		try {
-			appendGoalEvent(ctx, {
-				type: "goal_resumed",
-				goalId: state.goal.id,
-				reason: "user",
-				at: nowIso(),
-			});
-		} catch {
-			// Ledger append failure should not crash resume
-		}
 	}
 
 	function settingsValue(config: GoalSettings, key: keyof GoalSettings): string {
@@ -2260,21 +2344,51 @@ Verification contract:
 		},
 	});
 	pi.registerCommand("plan-status", {
-		description: "Show the active durable plan.",
-		handler: async (_rawArgs, ctx) => ctx.ui.notify(planStatusText(activePlan), "info"),
+		description: "Show active Plan metadata and how to review the exact body.",
+		handler: async (_rawArgs, ctx) => {
+			const text = activePlan ? `${planStatusText(activePlan)}\nRun /plan-view to review the exact saved body.` : planStatusText(null);
+			ctx.ui.notify(text, "info");
+		},
+	});
+	pi.registerCommand("plan-view", {
+		description: "Open the exact current Plan revision in a read-only scrollable review.",
+		handler: async (_rawArgs, ctx) => {
+			if (!activePlan) {
+				ctx.ui.notify("No active Plan.", "info");
+				return;
+			}
+			try {
+				const current = currentPlanRevision(ctx);
+				const review = await showPlanReviewDialog(ctx, current, "view");
+				if (review.reviewed) markPlanReviewed(current);
+			} catch (error) {
+				ctx.ui.notify((error as Error).message, "warning");
+			}
+		},
 	});
 	pi.registerCommand("plan-approve", {
-		description: "Explicitly approve the current saved plan revision for one execution.",
+		description: "Review and explicitly approve the exact current saved Plan revision for one execution.",
 		handler: async (_rawArgs, ctx) => {
-			const approved = withPlanLock(ctx, () => {
-				const diskPlan = readLatestActivePlan(ctx);
-				if (!activePlan || !samePlanRevision(diskPlan, activePlan) || diskPlan?.status !== "awaiting_approval") {
-					throw new Error("No current saved plan revision is available to approve.");
+			const candidate = currentPlanRevision(ctx, true);
+			if (ctx.hasUI) {
+				const review = await showPlanReviewDialog(ctx, candidate, "approve");
+				if (review.reviewed) markPlanReviewed(candidate);
+				if (review.decision !== "approve") {
+					ctx.ui.notify("Plan approval cancelled; the saved Plan remains unchanged.", "info");
+					return;
 				}
-				return diskPlan;
-			});
-			planApproval = { planId: approved.id, revision: approved.revision, contentHash: approved.contentHash, source: "command" };
-			ctx.ui.notify(`Approved plan ${approved.id} revision ${approved.revision} for one execution.`, "info");
+			}
+			const approved = currentPlanRevision(ctx, true);
+			if (!samePlanRevision(approved, candidate)) {
+				throw new Error("The Plan changed while it was being reviewed. Review the new revision before approving.");
+			}
+			planApproval = {
+				planId: approved.id,
+				revision: approved.revision,
+				contentHash: approved.contentHash,
+				source: ctx.hasUI ? "ui" : "command",
+			};
+			ctx.ui.notify(`Approved Plan ${approved.id} revision ${approved.revision} for one execution.`, "info");
 		},
 	});
 	pi.registerCommand("plan-clear", {
@@ -2437,7 +2551,7 @@ Verification contract:
 		promptSnippet: "Save the complete plan to Markdown and wait for user approval.",
 		promptGuidelines: [
 			"Call save_plan only after enough read-only investigation to produce a reliable implementation plan.",
-			"save_plan ends the planning turn. Do not implement until the user explicitly approves.",
+			"In interactive mode save_plan displays the exact saved Plan body before presenting Approve, Continue/revise, and Save-only choices. It always ends the planning turn; do not implement before execute_plan converts an approved revision.",
 		],
 		parameters: Type.Object({ plan: Type.String({ maxLength: MAX_PLAN_LENGTH, description: `Complete Markdown implementation plan (maximum ${MAX_PLAN_LENGTH} characters), including evidence, risks, steps, and verification.` }) }),
 		executionMode: "sequential",
@@ -2455,10 +2569,17 @@ Verification contract:
 				return writeActivePlanFile(ctx, revisePlan(diskPlan!, { status: "awaiting_approval", plan: planText }));
 			});
 			planApproval = null;
-			pi.appendEntry("pi-goal-plan-state", { version: 1, plan: activePlan });
+			clearPlanReview();
+			pi.appendEntry(PLAN_SESSION_STATE_ENTRY, planSessionState(activePlan));
+			const decision = await handleSavedPlanDecision(ctx, activePlan);
+			const handoff = decision === "approve"
+				? "Approved; Goal conversion has been queued."
+				: decision === "continue"
+					? "Saved; review/revision remains active."
+					: "Saved only; waiting for a later approval or revision.";
 			return {
-				content: [{ type: "text", text: `Plan saved for approval: ${activePlan.activePath} (revision ${activePlan.revision}, sha256 ${activePlan.contentHash})` }],
-				details: { planId: activePlan.id, path: activePlan.activePath, revision: activePlan.revision, contentHash: activePlan.contentHash },
+				content: [{ type: "text", text: `Plan saved for approval: ${activePlan.activePath} (revision ${activePlan.revision}, sha256 ${activePlan.contentHash})\n${handoff}` }],
+				details: { planId: activePlan.id, path: activePlan.activePath, revision: activePlan.revision, contentHash: activePlan.contentHash, decision },
 				terminate: true,
 			};
 		},
@@ -2521,16 +2642,17 @@ Verification contract:
 			const tokenMatches = planApproval?.planId === approvedPlan.id
 				&& planApproval.revision === approvedPlan.revision
 				&& planApproval.contentHash === approvedPlan.contentHash;
-			if (!tokenMatches) {
+			const reviewedToken = tokenMatches && (
+				!ctx.hasUI
+				|| planApproval?.source === "ui"
+				|| wasPlanReviewed(approvedPlan)
+			);
+			if (!tokenMatches || !reviewedToken) {
 				planApproval = null;
 				if (!ctx.hasUI) throw new Error("execute_plan requires explicit approval of this exact plan revision; headless execution fails closed.");
-				let confirmed = false;
-				try {
-					confirmed = await ctx.ui.confirm("Approve and execute plan?", `Plan ${approvedPlan.id}, revision ${approvedPlan.revision}\nSHA-256: ${approvedPlan.contentHash}`);
-				} catch {
-					confirmed = false;
-				}
-				if (!confirmed) {
+				const review = await showPlanReviewDialog(ctx, approvedPlan, "approve");
+				if (review.reviewed) markPlanReviewed(approvedPlan);
+				if (review.decision !== "approve") {
 					planApproval = null;
 					throw new Error("execute_plan requires explicit approval of this exact plan revision.");
 				}
@@ -2580,7 +2702,8 @@ Verification contract:
 			if (!state.goal) throw new Error("Plan conversion failed to create a goal.");
 			activePlan = null;
 			planApproval = null;
-			pi.appendEntry("pi-goal-plan-state", { version: 1, plan: null });
+			clearPlanReview();
+			pi.appendEntry(PLAN_SESSION_STATE_ENTRY, planSessionState(null));
 			beginAccounting();
 			return {
 				content: [{ type: "text", text: `Approved plan converted to goal.\nPlan archived: ${archivedPlan.archivedPath}\n${detailedSummary(state.goal)}` }],
@@ -2821,18 +2944,6 @@ ${objective}` : objective,
 						updatedAt: now,
 					};
 					setGoal(state.goal, ctx);
-					// Append ledger event for task list
-					try {
-						appendGoalEvent(ctx, {
-							type: "task_list_set",
-							goalId: state.goal.id,
-							taskCount: tasksToCreate.length,
-							blockCompletion: false,
-							at: now,
-						});
-					} catch {
-						// Ledger failure should not block creation
-					}
 					syncGoalTools();
 					updateUI(ctx);
 				}
@@ -3021,7 +3132,7 @@ ${objective}` : objective,
 				//   3) append the state entry and re-sync tools
 				//   4) clear the tweak drafting gate so propose_goal_tweak can't be re-used
 				state.goal = writeActiveGoalFile(ctx, next);
-				pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
+				appendGoalState(state.goal);
 				tweakDraftingFor = null;
 				// Reset autoContinue counter — plan changed, agent gets a fresh chain.
 				resetGetGoalNudgeState(state.goal.id);
@@ -3030,31 +3141,6 @@ ${objective}` : objective,
 				syncGoalTools();
 				updateUI(ctx);
 				ctx.ui.notify(`Goal tweaked: ${truncateText(changeSummary, 160)}`, "info");
-				// Append ledger event for tweak
-				try {
-					appendGoalEvent(ctx, {
-						type: "goal_tweaked",
-						goalId: state.goal.id,
-						changeSummary,
-						at: state.goal.updatedAt,
-					});
-				} catch {
-					// Ledger append failure should not crash tweak
-				}
-				// Append ledger event for task list change if tasks were provided
-				if (params.tasks && Array.isArray(params.tasks) && params.tasks.length > 0) {
-					try {
-						appendGoalEvent(ctx, {
-							type: "task_list_set",
-							goalId: state.goal.id,
-							taskCount: params.tasks.length,
-							blockCompletion: false,
-							at: state.goal.updatedAt,
-						});
-					} catch {
-						// Ledger append failure should not crash tweak
-					}
-				}
 				return {
 					content: [{
 						type: "text",
@@ -3112,6 +3198,7 @@ ${objective}` : objective,
 			if (params.completionSummary !== undefined && (typeof params.completionSummary !== "string" || params.completionSummary.length > MAX_WORKFLOW_COMPLETION_SUMMARY_LENGTH)) {
 				throw new Error(`complete_goal completionSummary must not exceed ${MAX_WORKFLOW_COMPLETION_SUMMARY_LENGTH} characters.`);
 			}
+			if (workflowSessionClosing || workflowSessionAbortController?.signal.aborted) return closingCompletionResult();
 			reconcileFocusedGoalFromDisk(ctx);
 
 			// -- Phase 2: Status validation --
@@ -3184,17 +3271,6 @@ ${objective}` : objective,
 					goalWidgetComponent?.invalidate();
 				}
 			};
-			// Append ledger: completion requested
-			try {
-				appendGoalEvent(ctx, {
-					type: "completion_requested",
-					goalId: auditTarget.id,
-					summary: params.completionSummary,
-					at: nowIso(),
-				});
-			} catch {
-				// Ledger append failure should not block completion
-			}
 			const settings = loadGoalSettingsFileConfig(ctx.cwd);
 			const auditorLabel = settings.provider || settings.model || settings.thinkingLevel
 				? `${settings.provider ?? "default"}/${settings.model ?? "default"}${settings.thinkingLevel ? `:${settings.thinkingLevel}` : ""}`
@@ -3210,20 +3286,7 @@ ${objective}` : objective,
 					display: true,
 					details: { phase: "skipped", goalId: auditTarget.id, auditor: auditorLabel },
 				});
-				try {
-					appendGoalEvent(ctx, {
-						type: "audit_skipped",
-						goalId: auditTarget.id,
-						reason: "disabled",
-						provider: settings.provider,
-						model: settings.model,
-						thinkingLevel: settings.thinkingLevel,
-						at: nowIso(),
-					});
-				} catch {
-					// Ledger append failure should not block completion
-				}
-				pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
+				appendGoalState(state.goal);
 				turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 				resetGetGoalNudgeState(state.goal?.id);
 				syncGoalTools();
@@ -3256,8 +3319,8 @@ ${objective}` : objective,
 						details: goalDetails(state.goal),
 					};
 				}
-				// Auditor disabled and confirmed — skip audit. Completion messaging and
-				// its ledger event must follow the final external gate and completion CAS.
+				// Auditor disabled and confirmed — completion messaging follows the final
+				// external gate and completion CAS.
 				const externalRejection = await commitCompletion();
 				if (externalRejection) return externalRejection;
 				pi.sendMessage<GoalAuditEventDetails>({
@@ -3266,20 +3329,7 @@ ${objective}` : objective,
 					display: true,
 					details: { phase: "skipped", goalId: auditTarget.id, auditor: auditorLabel },
 				});
-				try {
-					appendGoalEvent(ctx, {
-						type: "audit_skipped",
-						goalId: auditTarget.id,
-						reason: "disabled",
-						provider: settings.provider,
-						model: settings.model,
-						thinkingLevel: settings.thinkingLevel,
-						at: nowIso(),
-					});
-				} catch {
-					// Ledger append failure should not block completion
-				}
-				pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
+				appendGoalState(state.goal);
 				turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 				resetGetGoalNudgeState(state.goal?.id);
 				syncGoalTools();
@@ -3312,19 +3362,6 @@ ${objective}` : objective,
 				details: { phase: "started", goalId: auditTarget.id, auditor: auditorLabel },
 			}, { triggerTurn: true });
 			assertWorkflowCompletionOpen(ctx, completionSessionGeneration, completionSignal);
-			// Append ledger: audit started
-			try {
-				appendGoalEvent(ctx, {
-					type: "audit_started",
-					goalId: auditTarget.id,
-					provider: settings.provider,
-					model: settings.model,
-					thinkingLevel: settings.thinkingLevel,
-					at: nowIso(),
-				});
-			} catch {
-				// Ledger append failure should not block completion
-			}
 			// Set up auditor progress display (before createAgentSession)
 			const auditStartedAt = Date.now();
 			auditProgress = {
@@ -3401,20 +3438,7 @@ ${objective}` : objective,
 						display: true,
 						details: { phase: "skipped", goalId: auditTarget.id, auditor: auditorLabel },
 					});
-					try {
-						appendGoalEvent(ctx, {
-							type: "audit_skipped",
-							goalId: auditTarget.id,
-							reason: "user_aborted",
-							provider: settings.provider,
-							model: settings.model,
-							thinkingLevel: settings.thinkingLevel,
-							at: nowIso(),
-						});
-					} catch {
-						// Ledger append failure should not block completion
-					}
-					pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
+					appendGoalState(state.goal);
 					turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 					resetGetGoalNudgeState(state.goal?.id);
 					syncGoalTools();
@@ -3457,16 +3481,20 @@ ${objective}` : objective,
 			}
 			if (!auditor.approved) {
 				const verdict = auditor.error ? "error" : "disapproved" as const;
-				try {
-					appendGoalEvent(ctx, {
-						type: "audit_result",
-						goalId: auditTarget.id,
-						verdict,
-						report: auditor.output || "Auditor produced no output.",
-						at: nowIso(),
-					});
-				} catch {
-					// Ledger append failure should not block completion
+				const rejectionAt = nowIso();
+				const rejectionReport = (auditor.output || auditor.error || "Auditor produced no output.").trim().slice(0, 1_000);
+				if (state.goal?.id === auditTarget.id && state.goal.status === "active") {
+					try {
+						state.goal = commitExistingGoalMutation(ctx, {
+							...state.goal,
+							lastAuditRejection: { report: rejectionReport, at: rejectionAt },
+						});
+						appendGoalState(state.goal);
+					} catch {
+						// The audit rejection remains visible in this turn; a concurrent Goal
+						// mutation wins rather than being overwritten for diagnostic metadata.
+						reconcileFocusedGoalFromDisk(ctx, { preserveMemoryUsage: true });
+					}
 				}
 				// Clear auditor progress to restore normal widget state
 				auditProgress = null;
@@ -3508,18 +3536,7 @@ ${objective}` : objective,
 				display: true,
 				details: { phase: "approved", goalId: auditTarget.id, auditor: auditor.model },
 			});
-			try {
-				appendGoalEvent(ctx, {
-					type: "audit_result",
-					goalId: auditTarget.id,
-					verdict: "approved",
-					report: auditor.output || "Auditor approved completion.",
-					at: nowIso(),
-				});
-			} catch {
-				// Ledger append failure should not block completion
-			}
-			pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
+			appendGoalState(state.goal);
 			turnStoppedFor = state.goal ? { goalId: state.goal.id, turnSeq } : null;
 			resetGetGoalNudgeState(state.goal?.id);
 			syncGoalTools();
@@ -3657,18 +3674,6 @@ ${objective}` : objective,
 				`Goal aborted by agent.\nReason: ${truncateText(reason, 200)}${archiveLine}`,
 				"warning",
 			);
-			// Append ledger event for abort
-			try {
-				appendGoalEvent(ctx, {
-					type: "goal_aborted",
-					goalId: abortedGoalId,
-					reason,
-					archivePath: archived?.archivedPath,
-					at: nowIso(),
-				});
-			} catch {
-				// Ledger append failure should not crash abort
-			}
 			return {
 				content: [{
 					type: "text",
@@ -3745,7 +3750,7 @@ ${objective}` : objective,
 				checkpoint: { summary: summary.slice(0, 2000), nextAction: nextAction.slice(0, 1000), updatedAt: now },
 				updatedAt: now,
 			}));
-			pi.appendEntry(STATE_ENTRY, goalDetails(state.goal));
+			appendGoalState(state.goal);
 			syncGoalTools();
 			updateUI(ctx);
 			return {
@@ -3890,19 +3895,6 @@ ${objective}` : objective,
 			syncGoalTools();
 			updateUI(ctx);
 
-			// Append ledger event
-			try {
-				appendGoalEvent(ctx, {
-					type: "task_list_set",
-					goalId: state.goal.id,
-					taskCount: taskList.tasks.length,
-					blockCompletion,
-					at: now,
-				});
-			} catch {
-				// Ledger failure should not block task list proposal
-			}
-
 			return {
 				content: [{ type: "text", text: `Task list proposed and confirmed. ${taskList.tasks.length} task${taskList.tasks.length === 1 ? "" : "s"} set.${gateLabel}` }],
 				details: goalDetails(state.goal),
@@ -3998,19 +3990,6 @@ ${objective}` : objective,
 			syncGoalTools();
 			updateUI(ctx);
 
-			// Append ledger event
-			try {
-				appendGoalEvent(ctx, {
-					type: "task_complete",
-					goalId: state.goal.id,
-					taskId: params.taskId,
-					evidence,
-					at: now,
-				});
-			} catch {
-				// Ledger failure should not block task completion
-			}
-
 			const taskSummary = buildTaskSummary(state.goal.taskList!);
 			return {
 				content: [{ type: "text", text: `${params.taskId} complete. ${taskSummary}.` }],
@@ -4085,29 +4064,6 @@ promptGuidelines: [
 			setGoal(state.goal, ctx);
 			syncGoalTools();
 			updateUI(ctx);
-
-// Append ledger event
-			try {
-				if (wasAlreadySkipped) {
-					appendGoalEvent(ctx, {
-						type: "task_skipped",
-						goalId: state.goal.id,
-						taskId: params.taskId,
-	reason: "unskipped (toggle via skip_task)",
-						at: now,
-					});
-				} else {
-					appendGoalEvent(ctx, {
-						type: "task_skipped",
-						goalId: state.goal.id,
-						taskId: params.taskId,
-						reason: params.reason.trim(),
-						at: now,
-					});
-				}
-			} catch {
-				// Ledger failure should not block task skip
-			}
 
 			const taskSummary = buildTaskSummary(state.goal.taskList!);
 			const action = wasAlreadySkipped ? "unsikpped" : "skipped";
@@ -4186,6 +4142,12 @@ promptGuidelines: [
 
 	// #4 + C9 fix + Phase 5 C3: gate in-turn tool calls based on lifecycle state.
 	pi.on("tool_call", async (event, ctx) => {
+		if (workflowSessionClosing && event.toolName !== "get_goal") {
+			return {
+				block: true,
+				reason: "The pi session is closing. Do not call more tools or retry Goal completion.",
+			};
+		}
 		const stoppedGoalId = currentTurnStoppedGoalId();
 		// Post-stop in-turn block (C9 0ad8 fix): after pause_goal / abort_goal /
 		// complete_goal / propose_goal_tweak fires in this turn, block all subsequent tool calls except
@@ -4244,29 +4206,9 @@ promptGuidelines: [
 		}
 		refreshGoalDisplayFromDisk(ctx);
 
-		// Archive a goal that was marked complete by complete_goal but whose archival
-		// was deferred so the agent could see/recognize the audit result first.
-		// This runs after the agent's turn ends — the agent has now seen the result.
-		if (state.goal?.status === "complete" && !state.goal?.archivedPath) {
-			const completedGoal = state.goal;
-			const archived = archiveGoalFile(ctx, completedGoal);
-			resetGetGoalNudgeState(completedGoal.id);
-			goalsById.delete(completedGoal.id);
-			focusedGoalId = null;
-			appendFocusEntry(null, "completed");
-			syncGoalTools();
-			updateUI(ctx);
-			try {
-				appendGoalEvent(ctx, {
-					type: "goal_completed",
-					goalId: completedGoal.id,
-					archivePath: archived.archivedPath,
-					at: nowIso(),
-				});
-			} catch {
-				// Ledger append failure should not crash completion
-			}
-		}
+		// The agent has seen the completion result; finalize the one authoritative
+		// archive transition and its focus/pool cleanup.
+		finalizeCompletedGoal(ctx);
 
 		// If the assistant ended a turn without queuing more tool calls, push a continuation right away.
 		// #4: only queue if some real work was done this turn — otherwise the model is
@@ -4324,13 +4266,13 @@ promptGuidelines: [
 
 	pi.on("session_before_compact", async (_event, ctx) => {
 		accountProgress(ctx);
-		if (activePlan) persistPlan(ctx);
+		if (activePlan) reconcilePlanAtBoundary(ctx);
 	});
 
 	pi.on("session_compact", async (_event, ctx) => {
 		if (confirmationIntent !== null || tweakDraftingFor !== null) return;
 		if (state.goal) persist(ctx);
-		if (activePlan) persistPlan(ctx);
+		if (activePlan) reconcilePlanAtBoundary(ctx);
 		if (!activePlan) beginAccounting();
 		// Arm a deterministic compaction summary for the next agent turn.
 		// This replaces the generic reminder with artifact-backed state.
@@ -4433,17 +4375,9 @@ promptGuidelines: [
 				pauseExtras.push(`Pause reason (you set this in a prior turn via pause_goal): ${current.pauseReason ?? "(unknown)"}`);
 				if (current.pauseSuggestedAction) pauseExtras.push(`You suggested: ${current.pauseSuggestedAction}`);
 			}
-			// Inject durable auditor feedback if available
-			let auditorExtra = "";
-			try {
-				const ledger = readGoalLedger(ctx);
-				const auditorResult = latestAuditorResultForGoal(ledger.events, current.id);
-				if (auditorResult && auditorResult.verdict === "disapproved") {
-					auditorExtra = `\n\n[AUDITOR REJECTION] An independent auditor previously rejected a completion request for this goal. Reason: ${auditorResult.report.slice(0, 300)}\nAddress the auditor's objections before requesting completion again.`;
-				}
-			} catch {
-				// Ledger read failure should not break the prompt
-			}
+			const auditorExtra = current.lastAuditRejection
+				? `\n\n[AUDITOR REJECTION] ${current.lastAuditRejection.report.slice(0, 300)}\nAddress it before requesting completion again.`
+				: "";
 			return {
 				systemPrompt: `${currentSystemPrompt()}\n\n[PI GOAL PAUSED goalId=${current.id}]\n${untrustedObjectiveBlock(current)}${pauseExtras.join("\n")}${auditorExtra}\n\nThe goal is paused. Do not autonomously continue substantive work unless the user resumes it with /goal-resume. If the user explicitly asks to finish or abandon the paused goal, or the objective is already satisfied based on available evidence, you may call complete_goal or abort_goal without resuming. Do not call pause_goal again.`,
 			};
@@ -4451,26 +4385,13 @@ promptGuidelines: [
 		const activeGoal = state.goal;
 		const settings = loadGoalSettings(ctx.cwd);
 		let prompt = goalPrompt(activeGoal, settings);
-		// Inject durable auditor feedback if the latest result was a rejection
-		try {
-			const ledger = readGoalLedger(ctx);
-			const auditorResult = latestAuditorResultForGoal(ledger.events, activeGoal.id);
-			if (auditorResult && auditorResult.verdict === "disapproved" && ledger.events.some((e) => e.type === "completion_requested" && e.goalId === activeGoal.id)) {
-				prompt = `${prompt}\n\n[AUDITOR REJECTION goalId=${activeGoal.id}]\nAn independent auditor previously rejected a completion request for this goal. Reason: ${auditorResult.report.slice(0, 300)}\nAddress the auditor's objections before requesting completion again.`;
-			}
-		} catch {
-			// Ledger read failure should not break the prompt
+		if (activeGoal.lastAuditRejection) {
+			prompt = `${prompt}\n\n[AUDITOR REJECTION goalId=${activeGoal.id}]\n${activeGoal.lastAuditRejection.report.slice(0, 300)}\nAddress it before requesting completion again.`;
 		}
 		if (shouldInjectPostCompactReminder({ pending: postCompactReminderPending, goal: activeGoal })) {
 			postCompactReminderPending = false;
-			// Use deterministic compaction summary instead of generic reminder
-			try {
-				const ledger = readGoalLedger(ctx);
-				const compaction = buildCompactionSummary({ goalsById, focusedGoalId, ledgerEvents: ledger.events });
-				prompt = `${prompt}\n\n[POST-COMPACTION RESYNC goalId=${activeGoal.id}]\n${compaction}`;
-			} catch {
-				prompt = `${prompt}\n\n[POST-COMPACTION RESYNC goalId=${state.goal.id}]\nThe conversation was just compacted. Re-read the objective and continue from the actual artifacts/state; do not rely on memory of the prior chat.`;
-			}
+			const compaction = buildCompactionSummary({ goalsById, focusedGoalId, includeFocusedGoal: false });
+			prompt = `${prompt}\n\n[POST-COMPACTION RESYNC goalId=${activeGoal.id}]\n${compaction}`;
 		}
 		return { systemPrompt: `${currentSystemPrompt()}\n\n${prompt}` };
 	});
@@ -4492,29 +4413,31 @@ promptGuidelines: [
 		continuationQueuedFor = null;
 		if (!state.goal || state.goal.status !== "active" || !state.goal.autoContinue) return;
 		if (endedGoalId && state.goal.id !== endedGoalId) return;
-		if (!reconcileFocusedGoalFromDisk(ctx)) return;
+		if (!reconcileFocusedGoalFromDisk(ctx, { preserveMemoryUsage: true })) return;
 		if (hasAbortedAssistantMessage(event.messages) || ctx.signal?.aborted) {
 			pauseActiveGoal(ctx);
 			return;
 		}
-		persist(ctx);
 		updateUI(ctx);
 		queueContinuation(ctx);
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		workflowSessionClosing = true;
+		clearContinuationTimer();
+		if (state.goal) turnStoppedFor = { goalId: state.goal.id, turnSeq };
+		try { ctx.abort?.(); } catch {}
 		workflowSessionAbortController?.abort();
 		workflowSessionAbortController = null;
 		auditAbortController?.abort();
 		workflowCtx = null;
 		completionGateIds.clear();
-		accountProgress(ctx);
-		if (activePlan) persistPlan(ctx);
-		clearContinuationTimer();
+		if (state.goal?.status === "active") accountProgress(ctx);
+		if (activePlan) reconcilePlanAtBoundary(ctx);
+		finalizeCompletedGoal(ctx);
 		stopStatusRefresh();
 		terminalInputUnsubscribe?.();
 		terminalInputUnsubscribe = null;
-		if (state.goal) persist(ctx);
+		if (state.goal && state.goal.status !== "complete") persist(ctx);
 	});
 }

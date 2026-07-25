@@ -510,6 +510,44 @@ test("delayed gate approval cannot complete a concurrently mutated goal fingerpr
 	} finally { h.cleanup(); }
 });
 
+test("session closing stops fresh completion retries before auditor or gate work", async () => {
+	const h = harness();
+	try {
+		seedGoal(h);
+		await h.start();
+		await h.shutdown();
+		const beforeMessages = h.messages.length;
+		const result = await h.execute("complete_goal", {
+			status: "complete", completionSummary: "Done", verificationSummary: "Tests passed",
+		});
+		assert.equal(result.terminate, true);
+		assert.match(result.content[0].text, /session is closing/i);
+		assert.equal(h.messages.length, beforeMessages, "closing completion must not start an auditor");
+		assert.equal(activeGoal(h.ctx)?.status, "active");
+		const toolGate = await h.handlers.get("tool_call")?.[0]?.({ toolName: "complete_goal", args: {} }, h.ctx);
+		assert.equal(toolGate?.block, true);
+		assert.match(toolGate?.reason ?? "", /session is closing/i);
+	} finally { h.cleanup(); }
+});
+
+test("shutdown finalizes an already committed completion exactly once", async () => {
+	const h = harness();
+	try {
+		seedGoal(h);
+		await h.start();
+		const complete = await h.execute("complete_goal", {
+			status: "complete", completionSummary: "Done", verificationSummary: "Tests passed",
+		});
+		assert.match(complete.content[0].text, /Goal complete\./);
+		assert.equal(activeGoal(h.ctx)?.status, "complete");
+		await h.shutdown();
+		await h.shutdown();
+		assert.equal(activeGoal(h.ctx), null);
+		const archiveDir = path.join(h.cwd, goalsDirectoryForContext(h.ctx), "archived");
+		assert.equal(readdirSync(archiveDir).filter((name) => name.startsWith("goal_")).length, 1);
+	} finally { h.cleanup(); }
+});
+
 test("tool abort and session shutdown cancel pending gates without completing", async () => {
 	for (const mode of ["tool", "shutdown"] as const) {
 		const h = harness();

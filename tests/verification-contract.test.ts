@@ -148,7 +148,7 @@ test("verificationContractBlock: includes contract text and rules", () => {
 	assert.ok(block.includes("Run npm test (0 failures), search for remaining references"));
 	assert.ok(block.includes("complete_goal"));
 	assert.ok(block.includes("non-empty verificationSummary"));
-	assert.ok(block.includes("verify them against their contract") || block.includes("verified them against"));
+	assert.ok(block.includes("independent auditor cross-checks it"));
 });
 
 test("verificationContractBlock: mentions per-task contracts", () => {
@@ -156,5 +156,5 @@ test("verificationContractBlock: mentions per-task contracts", () => {
 		verificationContract: "Check all tests pass",
 	}));
 	assert.ok(block.includes("complete_task requires a verificationSummary"));
-	assert.ok(block.includes("task in the task list"));
+	assert.ok(block.includes("task contracts"));
 });

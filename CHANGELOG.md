@@ -8,6 +8,37 @@ with the `0.x` prefix indicating pre-1.0 development.
 
 ---
 
+## [0.19.0-plan.4] — 2026-07-24
+
+### Added
+
+- Scrollable Markdown review of the exact saved Plan revision before interactive approval.
+- `/plan-view` for read-only review of the current authoritative Plan body.
+- Shared body-visible review for `/plan-approve`, resumed natural-language approval, and `execute_plan` fallback confirmation.
+
+### Changed
+
+- Replaced full Goal transcript snapshots with bounded version-4 session references while retaining version-3 legacy migration reads.
+- Kept ordinary tool usage accounting in memory until a semantic mutation, compaction, or clean shutdown instead of rewriting the Goal file after every tool.
+- Removed new runtime ledger appends from Goal hot paths; legacy ledger utilities remain readable, while the latest auditor rejection is stored as bounded Goal state.
+- Compacted active/continuation prompts so the continuation is a small revision marker and does not repeat the objective, task tree, checkpoint, or verification contract.
+- Derived auditor progress from session events instead of exposing a progress-only model tool.
+
+### Fixed
+
+- Removed blind Plan approval surfaces that showed only a path, revision, or hash.
+- Made both the full TUI and ordinary selector fallback default to the fail-closed **Save only** action.
+- Revalidated the exact revision after review so concurrent Plan changes cannot reuse stale approval.
+- Made foreign same-cwd sessions fail closed instead of adopting, replacing, approving, clearing, or executing another session's active Plan.
+- Centralized completed-Goal finalization so session shutdown cannot restart the auditor/gate path or archive the same completion twice.
+
+## [0.19.0-plan.3] — 2026-07-24
+
+### Added
+
+- Plan question UI during investigation/review and an interactive save handoff with Approve/Continue/Save-only choices.
+- Version-2 bounded Plan session references and durable-handoff compaction coordination.
+
 ## [0.19.0-plan.1] — 2026-07-20
 
 ### Added

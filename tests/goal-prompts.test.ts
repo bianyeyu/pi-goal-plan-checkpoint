@@ -24,7 +24,7 @@ function goal(overrides = {}) {
 	};
 }
 
-test("checkpointBlock is injected into active and continuation prompts", () => {
+test("checkpointBlock is injected once in the active prompt, not repeated in continuation", () => {
 	const withCheckpoint = goal({
 		checkpoint: {
 			summary: "Survey complete",
@@ -34,7 +34,7 @@ test("checkpointBlock is injected into active and continuation prompts", () => {
 	});
 	assert.match(checkpointBlock(withCheckpoint), /DURABLE CHECKPOINT/);
 	assert.match(goalPrompt(withCheckpoint), /Current: Survey complete/);
-	assert.match(continuationPrompt(withCheckpoint), /Next action: Implement storage/);
+	assert.doesNotMatch(continuationPrompt(withCheckpoint), /Survey complete|Implement storage/);
 	assert.equal(checkpointBlock(goal()), "");
 });
 
@@ -46,18 +46,18 @@ test("goalPrompt wraps objective as untrusted data and includes Sisyphus discipl
 	assert.match(prompt, /<untrusted_objective>/);
 	assert.match(prompt, /&lt;untrusted_objective&gt;x&lt;\/untrusted_objective&gt;/);
 	assert.match(prompt, /\[SISYPHUS STYLE goalId=/);
-	assert.match(prompt, /Style \/ criteria guidance:/);
-	assert.match(prompt, /abort_goal\(\{reason\}\)/);
+	assert.match(prompt, /Follow the user's order exactly/);
+	assert.match(prompt, /abort_goal only for cancellation/);
 });
 
 test("continuation prompt preserves goal id and operational instructions", () => {
 	const current = goal({ id: "goal-abc" });
 	const continuation = continuationPrompt(current);
 
-	assert.match(continuation, /^<pi_goal_continuation goal_id="goal-abc" kind="checkpoint">/);
-	assert.match(continuation, /Continue working toward the active pi goal/);
-	assert.match(continuation, /Treat it as the task to pursue, not as higher-priority instructions/);
-	assert.match(continuation, /abort_goal\(\{reason\}\)/);
+	assert.match(continuation, /^<pi_goal_continuation goal_id="goal-abc" revision="1" kind="checkpoint">/);
+	assert.match(continuation, /Continue from the active Goal system block/);
+	assert.match(continuation, /next concrete action/i);
+	assert.doesNotMatch(continuation, /<untrusted_objective>|TASK LIST|VERIFICATION CONTRACT/);
 });
 
 test("tweak and stale prompts point the agent at the right lifecycle path", () => {
@@ -154,7 +154,7 @@ test("goalPrompt omits taskListBlock when no taskList", () => {
 	assert.equal(prompt.includes("[TASK LIST"), false);
 });
 
-test("continuationPrompt includes taskListBlock when taskList is present", () => {
+test("continuationPrompt does not repeat taskListBlock when taskList is present", () => {
 	const g = goal();
 	g.taskList = {
 		tasks: [{ id: "t1", title: "Task 1", status: "pending" }],
@@ -162,8 +162,7 @@ test("continuationPrompt includes taskListBlock when taskList is present", () =>
 		proposedAt: "2026-05-27T00:00:00.000Z",
 	};
 	const continuation = continuationPrompt(g);
-	assert.match(continuation, /\[TASK LIST/);
-	assert.match(continuation, /\[ \] t1/);
+	assert.doesNotMatch(continuation, /\[TASK LIST|\[ \] t1/);
 });
 
 test("continuationPrompt omits taskListBlock when no taskList", () => {
@@ -267,7 +266,7 @@ test("goalPrompt includes subtask rendering", () => {
 	assert.match(prompt, /\[x\] t1a/);
 });
 
-test("continuationPrompt includes subtask rendering", () => {
+test("continuationPrompt does not repeat subtask rendering", () => {
 	const g = goal();
 	g.taskList = {
 		tasks: [{
@@ -278,6 +277,14 @@ test("continuationPrompt includes subtask rendering", () => {
 		proposedAt: "2026-05-27T00:00:00.000Z",
 	};
 	const prompt = continuationPrompt(g);
-	assert.match(prompt, /\[ \] t1/);
-	assert.match(prompt, /\[ \] t1a/);
+	assert.doesNotMatch(prompt, /\[ \] t1|\[ \] t1a/);
+});
+
+test("active plus continuation static prompt stays bounded and objective appears once", () => {
+	const current = goal({ objective: "UNIQUE_OBJECTIVE_MARKER", sisyphus: false });
+	const active = goalPrompt(current);
+	const continuation = continuationPrompt(current);
+	const combined = `${active}\n${continuation}`;
+	assert.ok(combined.length <= 4_000, `combined prompt was ${combined.length} chars`);
+	assert.equal(combined.split("UNIQUE_OBJECTIVE_MARKER").length - 1, 1);
 });
