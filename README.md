@@ -2,7 +2,7 @@
 
 `pi-goal-plan-checkpoint` is a persistent Goal and Plan workflow for [pi](https://github.com/earendil-works/pi-coding-agent). It combines natural-language goal creation, structured tasks, prompt-guided planning, bounded durable checkpoints, auto-continuation, and independent completion audits.
 
-The extension is designed around one rule: **the user owns intent**. An explicit natural-language Goal request starts immediately without redundant confirmation; Plan Mode investigates read-only by instruction and waits for approval before implementation.
+The extension is designed around one rule: **the user owns intent**. An explicit natural-language Goal request starts immediately without redundant confirmation. Durable Plan Mode starts only from explicit planning or approval intent; answer-only research and analysis stay in normal conversation.
 
 ## Features
 
@@ -12,7 +12,7 @@ The extension is designed around one rule: **the user owns intent**. An explicit
 - **Session-private goals** — Each Pi session keeps its own durable goal pool under `.pi/goals/sessions/<session-id>/`; sessions sharing a cwd do not inherit or mutate one another's goals.
 - **Above-editor status widget** — See the current goal, status, file path, and progress at a glance while the agent works.
 - **Structured task lists with subtasks** — Break goals into trackable tasks. Agents can mark individual tasks or subtasks complete without stopping the turn. Subtask IDs are validated for uniqueness and depth.
-- **Prompt-guided Plan Mode** — Natural language or `/plan <topic>` (maximum 1,000 characters) starts read-only investigation by instruction, can ask blocking questions through the built-in TUI questionnaire, saves a durable Markdown plan (maximum 100,000 characters), and opens a scrollable review of the exact saved revision before Approve/Continue/Save-only choices and Goal conversion (maximum 2,000-character objective). Approval is one-shot and invalidates when the plan changes. It intentionally adds no tool sandbox or Bash allowlist.
+- **Prompt-guided Plan Mode** — Explicit requests for a durable implementation plan, a Plan/review/approval step before implementation, or `/plan <topic>` (maximum 1,000 characters) start read-only investigation by instruction. Answer-only investigation, analysis, audit, comparison, recommendation, and “look into this” requests stay in normal conversation unless the user also asks for an implementation plan. Plan Mode can ask blocking questions through the built-in TUI questionnaire, saves a durable Markdown plan (maximum 100,000 characters), and opens a scrollable review of the exact saved revision before Approve/Continue/Save-only choices and Goal conversion (maximum 2,000-character objective). Approval is one-shot and invalidates when the plan changes. It intentionally adds no tool sandbox or Bash allowlist.
 - **Durable checkpoints** — `checkpoint_goal` keeps the latest current-state and next-action checkpoint inside the active goal Markdown file so long work survives context churn without growing an unbounded log.
 - **Verification contracts** — Attach plain-text requirements to a goal or task (e.g. "Run npm test, zero failures"). The agent must provide matching evidence before `complete_goal` or `complete_task` will succeed.
 - **Independent completion auditor** — When a goal is marked complete, a separate pi agent inspects the workspace, verifies every success criterion, and approves or rejects before the goal is archived. You can press Escape during an audit to abort it. Configure the auditor model via `/goal-settings`.
@@ -82,6 +82,16 @@ If the objective is already final and should start immediately, use:
 /sisyphus-set Refactor auth flow exactly as ordered: 1) extract token validation. 2) wire it into login. 3) update tests.
 ```
 
+### Plan Mode
+
+Use Plan Mode when you want a durable implementation plan reviewed before any project mutation:
+
+```text
+/plan Investigate the auth architecture, produce an implementation plan, and wait for my approval.
+```
+
+A request that only asks to investigate, analyze, audit, compare, recommend, or judge whether something is worthwhile remains an ordinary read-only conversation. It does not create `.pi/plans/` state unless the user also asks for a durable implementation plan or approval boundary.
+
 ## User commands
 
 ```text
@@ -139,7 +149,7 @@ The extension exposes tools only when they make sense for the current lifecycle 
 | `skip_task` | active or paused goal | Mark a task skipped with a required reason (does not stop turn) |
 | `propose_goal_tweak` | tweak drafting only | Submit a revision to the focused goal (shows Confirm / Continue Chatting dialog) |
 | `checkpoint_goal` | focused active goal | Replace the bounded durable current-state/next-action checkpoint |
-| `start_plan` | always | Start prompt-guided read-only investigation and create `.pi/plans/` state |
+| `start_plan` | always | After explicit durable planning/approval intent, start prompt-guided read-only investigation and create `.pi/plans/` state; not for answer-only analysis |
 | `save_plan` | always | Save the complete Markdown plan, show the exact revision in a scrollable TUI review, offer Approve/Continue/Save-only, and end the planning turn |
 | `execute_plan` | always | After current-turn clear English/Chinese interactive or RPC approval, `/plan-approve`, or UI approval of the exact revision/hash, atomically consume approval, archive the plan, and convert it into a goal with a maximum 2,000-character objective and at most 50 initial tasks |
 | `step_complete` | hidden / legacy | Compatibility no-op; Sisyphus no longer requires a step counter |

@@ -42,7 +42,7 @@ Add safe atomic Markdown storage parallel to goal storage. Restore the latest sa
 
 ## Plan tools
 
-- `start_plan(topic)` accepts at most 1,000 characters, creates/replaces the active plan, and returns the investigation contract.
+- `start_plan(topic)` accepts at most 1,000 characters, creates/replaces the active plan, and returns the investigation contract. Its `description`, `promptSnippet`, and `promptGuidelines` require explicit durable planning/approval intent and explicitly exclude answer-only investigation, analysis, audit, comparison, recommendation, and “look into this” requests. This is a prompt-routing contract rather than a brittle natural-language regex gate; `/plan <topic>` remains an explicit command path.
 - `save_plan(plan)` rejects content over 100,000 characters, CAS-persists the finished plan, and enters `awaiting_approval`; its result is a bounded id/path/revision/hash acknowledgement.
 - `execute_plan(objective?, tasks?)` validates all parameters before prompting, limits explicit or derived objectives to 2,000 characters, requires one-shot approval for the exact id/revision/hash, CAS-archives that revision, and creates/focuses a goal immediately. Any failed attempt clears approval. Recovery and deduplication match id+revision+hash, with id-only fallback only for links where both fingerprint fields are absent.
 - Bounded clear English and Chinese natural-language approval is captured only from Pi's `input` event with `interactive`/`rpc` origin in the current turn; extension input never approves. `/plan-approve` and an interactive UI prompt are explicit alternatives; headless paths fail closed.
@@ -58,6 +58,7 @@ Do not return a `compaction` object from this extension. Existing `session_befor
 
 ## Verification
 
+- Tool-metadata regression coverage proves `start_plan` requires explicit durable planning/approval intent, carries answer-only negative cases, and no longer exposes the old broad investigate/analyze trigger.
 - Unit tests for checkpoint normalization, cloning, file roundtrip, prompt injection, and compaction summary.
 - Unit tests for plan file lifecycle and prompt text.
 - Integration tests for direct `create_goal`, plan-to-goal conversion, tool visibility, and no confirmation UI.

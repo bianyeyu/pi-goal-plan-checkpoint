@@ -8,6 +8,18 @@ with the `0.x` prefix indicating pre-1.0 development.
 
 ---
 
+## [0.19.0-plan.5] — 2026-07-25
+
+### Changed
+
+- Narrowed `start_plan` routing guidance to explicit durable planning, Plan Mode, or pre-implementation approval intent.
+- Kept answer-only investigation, analysis, audit, comparison, recommendation, and “look into this” requests in normal read-only conversation unless the user also asks for an implementation plan.
+- Directed high-risk but non-Plan requests to normal conversational clarification instead of automatic Plan Mode escalation.
+
+### Added
+
+- Regression coverage for the positive planning-intent contract and answer-only negative cases exposed through the tool metadata.
+
 ## [0.19.0-plan.4] — 2026-07-24
 
 ### Added

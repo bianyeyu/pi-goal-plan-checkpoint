@@ -20,7 +20,9 @@ Ambiguous requests are clarified in normal conversation. Existing `/goals` and `
 
 ### Plan mode
 
-When the user asks to investigate and plan before changing anything, the assistant calls `start_plan`. Plan topics are limited to 1,000 characters, and the final converted goal objective (derived or explicit) is limited to 2,000 characters.
+When the user explicitly requests Plan Mode, a durable implementation plan, or a plan/review/approval step before changing anything, the assistant calls `start_plan`. Plan topics are limited to 1,000 characters, and the final converted goal objective (derived or explicit) is limited to 2,000 characters.
+
+Answer-only requests to investigate, analyze, audit, compare, recommend, judge whether something is worthwhile, or “look into this” remain ordinary read-only conversation unless the user also asks for an implementation plan or approval boundary. If a high-risk task might benefit from planning but the user did not request Plan Mode, the assistant clarifies in normal conversation instead of escalating automatically. `/plan <topic>` remains an explicit Plan Mode entry point.
 
 Plan mode is a prompt-level contract, not a permission sandbox:
 
@@ -50,4 +52,5 @@ This is deliberately bounded. Every mutation of an existing active goal—includ
 - No hard read-only permission gate.
 - No second compaction provider.
 - No mandatory plan phase before goal execution.
+- No durable Plan state for answer-only research, analysis, audit, comparison, or recommendation.
 - No confirmation dialog after explicit natural-language goal creation.

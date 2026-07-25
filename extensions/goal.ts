@@ -2524,10 +2524,12 @@ Verification contract:
 	pi.registerTool(defineTool({
 		name: START_PLAN_TOOL_NAME,
 		label: "Start Plan",
-		description: "Enter prompt-guided read-only investigation for an explicit user-requested topic. No permission gate is added.",
-		promptSnippet: "Start a durable Plan Mode investigation from explicit natural language.",
+		description: "Enter durable Plan Mode only when the user explicitly requests an implementation plan or approval boundary before implementation. Do not use it for answer-only analysis.",
+		promptSnippet: "Start durable Plan Mode only for explicit planning and approval intent.",
 		promptGuidelines: [
-			"Call start_plan when the user explicitly asks to investigate, analyze, or plan before implementation.",
+			"Call start_plan only when the user explicitly requests Plan Mode, a durable implementation plan, or a plan/review/approval step before implementation.",
+			"Do not call start_plan for answer-only investigation, analysis, audit, comparison, recommendation, or 'look into this' requests; handle those read-only in normal conversation unless the user also asks for an implementation plan.",
+			"If a high-risk task might benefit from planning but the user did not request Plan Mode, clarify in normal conversation rather than starting Plan Mode automatically.",
 			"Plan Mode is instruction-guided: use tools read-only, do not modify project files, and save the finished plan with save_plan.",
 		],
 		parameters: Type.Object({ topic: Type.String({ maxLength: MAX_PLAN_TOPIC_LENGTH, description: `What to investigate and plan (maximum ${MAX_PLAN_TOPIC_LENGTH} characters).` }) }),

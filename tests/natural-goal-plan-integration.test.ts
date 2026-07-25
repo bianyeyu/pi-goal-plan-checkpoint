@@ -197,6 +197,28 @@ test("startup migrates only transcript-owned legacy goals and leaves a blank sam
 	}
 });
 
+test("start_plan guidance requires explicit durable planning intent and excludes answer-only analysis", () => {
+	const h = harness();
+	try {
+		const start = h.tools.get("start_plan");
+		assert.ok(start);
+		const guidance = [
+			start.description,
+			start.promptSnippet,
+			...(start.promptGuidelines ?? []),
+		].join("\n");
+
+		assert.match(guidance, /explicit(?:ly)? requests?.*(?:Plan Mode|implementation plan|planning)/i);
+		assert.match(guidance, /approval (?:step|boundary)/i);
+		assert.match(guidance, /Do not call start_plan for answer-only investigation, analysis, audit, comparison, recommendation/i);
+		assert.match(guidance, /handle those read-only in normal conversation/i);
+		assert.match(guidance, /did not request Plan Mode.*clarify in normal conversation/i);
+		assert.doesNotMatch(guidance, /asks to investigate, analyze, or plan before implementation/i);
+	} finally {
+		h.cleanup();
+	}
+});
+
 test("Plan Mode stays prompt-guided, saves Markdown, and converts approved plan to a goal", async () => {
 	const h = harness();
 	try {
