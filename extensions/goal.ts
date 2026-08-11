@@ -735,7 +735,18 @@ export default function goalExtension(pi: ExtensionAPI): void {
 				active.add(QUESTION_TOOL_NAME);
 				active.add(QUESTIONNAIRE_TOOL_NAME);
 			}
-			pi.setActiveTools(Array.from(active));
+			// Only push when the set actually differs. syncGoalTools runs from several
+			// events per turn (turn_start, before_agent_start, tool_execution_end, ...) and
+			// usually recomputes an identical set. Pushing an unchanged set still makes pi
+			// reassemble the system prompt, which breaks extensions that track prompt
+			// provenance: pi-claude-bridge records the prompt at before_agent_start and
+			// aborts the turn when the prompt finally used no longer matches it.
+			const nextTools = Array.from(active);
+			const currentSignature = [...initialTools].sort().join("\u0000");
+			const nextSignature = [...nextTools].sort().join("\u0000");
+			if (currentSignature !== nextSignature) {
+				pi.setActiveTools(nextTools);
+			}
 		} catch (err) {
 			console.error("[pi-goal] syncGoalTools error:", err instanceof Error ? err.message : String(err));
 		}
