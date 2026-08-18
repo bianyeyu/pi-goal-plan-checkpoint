@@ -8,6 +8,14 @@ with the `0.x` prefix indicating pre-1.0 development.
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- Provider-error circuit breaker for the Goal continuation loop (`goal-error-breaker.ts`). A turn whose final assistant message ends with `stopReason: "error"` no longer re-fires continuation ~50ms later: consecutive error turns escalate the continuation delay along a backoff schedule (5s → 15s → 1m → 3m → 5m → 10m → 15m, tail repeats), and after 10 consecutive error turns the Goal is paused durably with `pauseReason`/`pauseSuggestedAction` instead of hammering the provider all night. Healthy turns, fresh goals, and manual resumes reset the streak. Env overrides: `PI_GOAL_ERROR_BREAKER_MAX`, `PI_GOAL_ERROR_BREAKER_CAP_MS`.
+
+---
+
 ## [0.19.0-plan.5] — 2026-07-25
 
 ### Changed

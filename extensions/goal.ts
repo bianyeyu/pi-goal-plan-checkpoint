@@ -79,6 +79,7 @@ import {
 	type GoalTaskList,
 } from "./goal-record.ts";
 import { buildCompactionSummary } from "./goal-compaction.ts";
+import { ProviderErrorBreaker } from "./goal-error-breaker.ts";
 import {
 	archiveActiveGoalFileCas,
 	archiveGoalFile,
@@ -515,6 +516,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
 	let continuationScheduledFor: string | null = null;
 	let continuationTimer: ReturnType<typeof setTimeout> | null = null;
 	let runningGoalId: string | null = null;
+	const providerErrorBreaker = new ProviderErrorBreaker();
 	let terminalInputUnsubscribe: (() => void) | null = null;
 	let statusRefreshTimer: ReturnType<typeof setInterval> | null = null;
 	let statusRefreshCtx: ExtensionContext | null = null;
@@ -1359,6 +1361,20 @@ export default function goalExtension(pi: ExtensionAPI): void {
 		ctx.ui.notify("Goal paused.", "info");
 	}
 
+	function pauseGoalForProviderErrors(ctx: ExtensionContext, errorCount: number): void {
+		if (!state.goal || state.goal.status !== "active") return;
+		const pausedGoalId = state.goal.id;
+		state.goal = {
+			...state.goal,
+			autoContinue: false,
+			pauseReason: `${errorCount} consecutive provider-error turns`,
+			pauseSuggestedAction: "Check provider status/quota, then resume the goal.",
+		};
+		stopActiveGoal("paused", "agent", ctx);
+		resetGetGoalNudgeState(pausedGoalId);
+		ctx.ui.notify(`Goal paused after ${errorCount} consecutive provider errors. Resume it once the provider recovers.`, "error");
+	}
+
 	function syncTerminalInputPause(ctx: ExtensionContext): void {
 		if (!ctx.hasUI) return;
 		terminalInputUnsubscribe?.();
@@ -1713,7 +1729,7 @@ Verification contract:
 	}
 
 
-	function queueContinuation(ctx: ExtensionContext, force = false): void {
+	function queueContinuation(ctx: ExtensionContext, force = false, minDelayMs = 0): void {
 		if (confirmationIntent !== null || tweakDraftingFor !== null) return;
 		if (!state.goal || state.goal.status !== "active" || !state.goal.autoContinue) return;
 		const goalId = state.goal.id;
@@ -1725,6 +1741,7 @@ Verification contract:
 		} catch {
 			return;
 		}
+		delay = Math.max(delay, minDelayMs);
 		continuationScheduledFor = goalId;
 		continuationTimer = setTimeout(() => sendQueuedContinuation(ctx, goalId), delay);
 		continuationTimer.unref?.();
@@ -1748,6 +1765,7 @@ Verification contract:
 		beginAccounting();
 		// Reset continuation nudge state — this is a fresh goal.
 		resetGetGoalNudgeState(state.goal?.id);
+		providerErrorBreaker.reset();
 		// A goal was committed — clear pending confirmation intent if any.
 		confirmationIntent = null;
 		ctx.ui.notify(buildGoalRunningNotification(config), "info");
@@ -2161,6 +2179,7 @@ Verification contract:
 		);
 		beginAccounting();
 		resetGetGoalNudgeState(state.goal.id);
+		providerErrorBreaker.reset();
 		ctx.ui.notify("Goal resumed.", "info");
 		emitWorkflowLifecycle(GOAL_WORKFLOW_LIFECYCLE_RESUMED, ctx, state.goal.id, "user");
 		queueContinuation(ctx, true);
@@ -4268,6 +4287,7 @@ promptGuidelines: [
 			const shouldResume = await ctx.ui.confirm("Resume paused goal?", `Goal: ${current.objective}`);
 			if (shouldResume) {
 				setGoal({ ...current, status: "active", autoContinue: true, stopReason: undefined, pauseReason: undefined, pauseSuggestedAction: undefined }, ctx);
+				providerErrorBreaker.reset();
 				emitWorkflowLifecycle(GOAL_WORKFLOW_LIFECYCLE_RESUMED, ctx, current.id, "user");
 			}
 		}
@@ -4429,6 +4449,20 @@ promptGuidelines: [
 		if (!reconcileFocusedGoalFromDisk(ctx, { preserveMemoryUsage: true })) return;
 		if (hasAbortedAssistantMessage(event.messages) || ctx.signal?.aborted) {
 			pauseActiveGoal(ctx);
+			return;
+		}
+		const breakerDecision = providerErrorBreaker.observeTurn(event.messages);
+		if (breakerDecision.action === "pause") {
+			pauseGoalForProviderErrors(ctx, breakerDecision.consecutiveErrors);
+			return;
+		}
+		if (breakerDecision.action === "backoff") {
+			ctx.ui.notify(
+				`Provider error (${breakerDecision.consecutiveErrors} in a row); retrying goal continuation in ${Math.round(breakerDecision.delayMs / 1000)}s.`,
+				"warning",
+			);
+			updateUI(ctx);
+			queueContinuation(ctx, true, breakerDecision.delayMs);
 			return;
 		}
 		updateUI(ctx);
